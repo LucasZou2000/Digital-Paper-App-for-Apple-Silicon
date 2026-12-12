@@ -1,0 +1,119 @@
+import Foundation
+
+struct PaperEntry: Identifiable, Hashable, Sendable, Decodable {
+    let id: String
+    let path: String
+    let isFolder: Bool
+    let size: Int64?
+    let modified: String?
+
+    var name: String { (path as NSString).lastPathComponent }
+    var parent: String { (path as NSString).deletingLastPathComponent }
+    var displayName: String { isFolder ? name : (name as NSString).deletingPathExtension }
+
+    init(id: String, path: String, isFolder: Bool, size: Int64? = nil, modified: String? = nil) {
+        self.id = id
+        self.path = path
+        self.isFolder = isFolder
+        self.size = size
+        self.modified = modified
+    }
+
+    enum Keys: String, CodingKey {
+        case id = "entry_id", path = "entry_path", type = "entry_type"
+        case size = "file_size", date = "modified_date"
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Keys.self)
+        let path = try fields.decode(String.self, forKey: .path)
+        let id = try fields.decode(String.self, forKey: .id)
+        let type = try fields.decode(String.self, forKey: .type)
+        guard Self.validPath(path), Self.validID(id), ["folder", "document"].contains(type) else {
+            throw PaperError("设备返回了无法识别的文档记录。")
+        }
+        let number = try? fields.decode(Int64.self, forKey: .size)
+        let text = try? fields.decode(String.self, forKey: .size)
+        self.init(id: id, path: path, isFolder: type == "folder",
+                  size: number ?? text.flatMap(Int64.init), modified: try? fields.decode(String.self, forKey: .date))
+    }
+
+    static func validID(_ id: String) -> Bool {
+        !id.isEmpty && id != "." && id != ".." && id.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+                || [45, 46, 95].contains($0)
+        }
+    }
+
+    static func validPath(_ path: String) -> Bool {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        return parts.first == "Document" && parts.allSatisfy {
+            !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\\")
+                && $0.rangeOfCharacter(from: .controlCharacters) == nil
+        }
+    }
+
+    static func localContents(_ directory: URL) throws -> [PaperEntry] {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .isPackageKey]
+        return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys),
+                                                           options: [.skipsHiddenFiles]).compactMap { url in
+            guard let values = try? url.resourceValues(forKeys: keys), values.isSymbolicLink != true,
+                  values.isPackage != true, values.isDirectory == true ||
+                  (values.isRegularFile == true && url.pathExtension.lowercased() == "pdf") else { return nil }
+            return Self(id: url.path, path: url.path, isFolder: values.isDirectory == true,
+                        size: values.fileSize.map(Int64.init))
+        }
+    }
+}
+
+struct EntryList: Decodable {
+    let entries: [PaperEntry]
+    let truncated: Bool
+
+    enum Keys: String, CodingKey { case items = "entry_list", count }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        let count = (try? c.decode(Int.self, forKey: .count))
+            ?? (try? c.decode(String.self, forKey: .count)).flatMap(Int.init)
+        entries = try c.decode([PaperEntry].self, forKey: .items)
+        truncated = (count ?? entries.count) != entries.count
+    }
+}
+
+enum Wire {
+    // Matches the reader's application/x-www-form-urlencoded path segments.
+    static func encode(_ text: String) -> String {
+        var result = ""
+        for b in text.precomposedStringWithCanonicalMapping.utf8 {
+            switch b {
+            case 32: result += "+"
+            case 48...57, 65...90, 97...122, 45, 46, 95, 126: result.unicodeScalars.append(UnicodeScalar(b))
+            default: result += String(format: "%%%02X", b)
+            }
+        }
+        return result
+    }
+
+    static func multipart(filename: String, pdf: Data, boundary: String) -> Data {
+        var data = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(encode(filename))\"\r\n".utf8)
+        data.append(Data("Content-Type: application/pdf\r\n\r\n".utf8))
+        data.append(pdf)
+        data.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        return data
+    }
+
+    static func sessionCookie(from header: String?) throws -> String {
+        guard let header, let pair = header.split(separator: ";").first, pair.hasPrefix("Credentials="),
+              pair.count > "Credentials=".count, pair.utf8.allSatisfy({ (33...126).contains($0) })
+        else { throw PaperError("设备没有返回有效会话，请重新连接。") }
+        return String(pair)
+    }
+
+    static func validatePDF(_ data: Data) throws {
+        guard data.prefix(1024).range(of: Data("%PDF-".utf8)) != nil,
+              data.suffix(4096).range(of: Data("%%EOF".utf8)) != nil else {
+            throw PaperError("PDF 数据不完整，已停止传输。")
+        }
+    }
+}
