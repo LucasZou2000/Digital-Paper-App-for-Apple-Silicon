@@ -69,13 +69,17 @@ struct PaperEntry: Identifiable, Hashable, Sendable, Decodable {
 
     static func localContents(_ directory: URL) throws -> [PaperEntry] {
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .isPackageKey]
-        return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys),
+        let root = directory.resolvingSymlinksInPath()
+        return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys),
                                                            options: [.skipsHiddenFiles]).compactMap { url in
             try Task.checkCancellation()
             guard let values = try? url.resourceValues(forKeys: keys), values.isSymbolicLink != true,
                   values.isPackage != true, values.isDirectory == true ||
                   (values.isRegularFile == true && url.pathExtension.lowercased() == "pdf") else { return nil }
-            return Self(id: url.path, path: url.path, isFolder: values.isDirectory == true,
+            // FileManager may enumerate /var as /private/var. Keep the same
+            // spelling as the selected root for selection and parent navigation.
+            let path = directory.appendingPathComponent(url.lastPathComponent, isDirectory: values.isDirectory == true).path
+            return Self(id: path, path: path, isFolder: values.isDirectory == true,
                         size: values.fileSize.map(Int64.init))
         }
     }

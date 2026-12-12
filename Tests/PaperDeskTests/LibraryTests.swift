@@ -35,7 +35,8 @@ import Foundation
     desk.showLocal(root, root: false)
     await desk.listing?.value
     #expect(desk.error == nil)
-    desk.selected = try #require(desk.files.first).id
+    #expect(desk.files.first?.id == file.path)
+    desk.selected = file.path
     desk.refresh()
     await desk.listing?.value
     #expect(desk.current?.name == file.lastPathComponent)
@@ -44,6 +45,31 @@ import Foundation
     await desk.listing?.value
     #expect(desk.current == nil)
     #expect(desk.selected == nil)
+}
+
+@MainActor @Test func aliasedRootKeepsSelectionAndParentBoundary() async throws {
+    let fm = FileManager.default
+    let temp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let actual = temp.appendingPathComponent("Library", isDirectory: true)
+    let alias = temp.appendingPathComponent("Shortcut", isDirectory: true)
+    let nested = actual.appendingPathComponent("Notes", isDirectory: true)
+    try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: temp) }
+    try fm.createSymbolicLink(at: alias, withDestinationURL: actual)
+    let url = alias.appendingPathComponent("Example.pdf")
+    try Data().write(to: url)
+    let desk = Desk()
+    desk.localRoot = alias
+    desk.showLocal(alias, root: false, select: url.path)
+    await desk.listing?.value
+    #expect(desk.current?.path == url.path)
+    desk.enter(try #require(desk.files.first { $0.isFolder }))
+    await desk.listing?.value
+    #expect(desk.canGoUp)
+    desk.goUp()
+    await desk.listing?.value
+    #expect(desk.directory?.path == alias.path)
+    #expect(!desk.canGoUp)
 }
 
 @MainActor @Test func navigationKeepsOnlyVisibleSelectionsAndRestoresEachShelf() {

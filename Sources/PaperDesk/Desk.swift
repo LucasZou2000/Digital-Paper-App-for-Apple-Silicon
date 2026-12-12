@@ -178,7 +178,7 @@ enum DeskSheet: String, Identifiable {
         guard canGoUp else { return }
         if shelf == .local, let directory {
             let parent = directory.deletingLastPathComponent()
-            showLocal(parent, root: parent.path == localRoot?.path)
+            showLocal(parent, root: false)
         } else {
             remote = (remote as NSString).deletingLastPathComponent
         }
@@ -218,14 +218,14 @@ enum DeskSheet: String, Identifiable {
         }
     }
 
-    func reloadRemote(_ reader: Reader) async throws {
+    func reloadRemote(_ reader: Reader, reloadPreview: Bool = true) async throws {
         let entries = try await reader.entries()
         try Task.checkCancellation()
-        replaceIndex(entries)
+        replaceIndex(entries, reloadPreview: reloadPreview)
     }
 
     func replaceIndex(_ entries: [PaperEntry], reloadPreview: Bool = true) {
-        index = entries
+        if index != entries { index = entries }
         if remote != "Document", !index.contains(where: { $0.isFolder && $0.path == remote }) { remote = "Document" }
         if shelf == .reader { refreshSelection(reloadPreview: reloadPreview) }
     }
@@ -248,10 +248,11 @@ enum DeskSheet: String, Identifiable {
             defer { job = nil; progress = nil; taskLabel = ""; stopping = false }
             do { try await action() }
             catch {
-                if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                if Task.isCancelled && (error is CancellationError || (error as? URLError)?.code == .cancelled) {
                     notice = "任务已停止，已完成的项目会保留。请刷新后查看。"
+                } else {
+                    self.error = taskLabel + "\n" + error.localizedDescription
                 }
-                else { self.error = error.localizedDescription }
             }
         }
     }
@@ -269,7 +270,7 @@ enum DeskSheet: String, Identifiable {
         sheet = nil
         run("新建文件夹") {
             try await reader.ensureFolder(path)
-            try await self.reloadRemote(reader)
+            try await self.reloadRemote(reader, reloadPreview: false)
             if self.shelf == .reader && self.remote == parent { self.remote = path }
             self.notice = "文件夹已就绪 · \(name)"
         }
@@ -290,8 +291,9 @@ enum DeskSheet: String, Identifiable {
                 try await reader.uploadNew(bytes, to: path)
             }
             self.progress = 1
-            try await self.reloadRemote(reader)
             self.notice = "已发送 \(files.count) 份，跳过 \(skipped) 份 · \(plan.target)"
+            self.taskLabel = "刷新电子纸目录"
+            try await self.reloadRemote(reader, reloadPreview: false)
         }
     }
 

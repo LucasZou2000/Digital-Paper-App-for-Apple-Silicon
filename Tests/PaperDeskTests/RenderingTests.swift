@@ -104,6 +104,47 @@ import PDFKit
         finder.clear()
     }
     print("PDFKit rendered \(doc.pageCount)-page document, \(desk.files.count) library entries")
+
+    // Replace only a disposable copy. The last good document must stay on
+    // screen until a complete replacement is available.
+    let fm = FileManager.default
+    let sandbox = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try fm.createDirectory(at: sandbox, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: sandbox) }
+    let copy = sandbox.appendingPathComponent("Reading + notes 01.pdf")
+    try fm.copyItem(at: file, to: copy)
+    desk.showLocal(sandbox, root: false, select: copy.path)
+    await desk.listing?.value
+    try #require(desk.current?.path == copy.path)
+    for _ in 0..<60 where surface(view) === pdf || surface(view)?.currentPage == nil {
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    let copyView = try #require(surface(view))
+    let good = try #require(copyView.document)
+    #expect(copyView !== pdf)
+    try Data("incomplete".utf8).write(to: copy, options: .atomic)
+    window.appearance = NSAppearance(named: .darkAqua)
+    window.setContentSize(NSSize(width: 830, height: 550))
+    desk.refresh()
+    await desk.listing?.value
+    try await Task.sleep(for: .milliseconds(500))
+    #expect(surface(view) === copyView)
+    #expect(copyView.document === good)
+    #expect(copyView.currentPage != nil)
+    let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+    view.cacheDisplay(in: view.bounds, to: bitmap)
+    let preview = try #require(bitmap.representation(using: .png, properties: [:]))
+    try preview.write(to: URL(fileURLWithPath: folder).appendingPathComponent("failed-refresh.png"))
+    try fm.removeItem(at: copy)
+    try fm.copyItem(at: file, to: copy)
+    desk.refresh()
+    await desk.listing?.value
+    for _ in 0..<60 where copyView.document === good || copyView.currentPage == nil {
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    #expect(copyView.document !== good)
+    #expect(copyView.document?.pageCount == doc.pageCount)
+    #expect(copyView.currentPage != nil)
 }
 
 // Read-only planning benchmark for an opt-in local tree. No upload closure is invoked.
