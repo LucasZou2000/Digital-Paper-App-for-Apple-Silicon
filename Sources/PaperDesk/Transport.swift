@@ -78,6 +78,57 @@ private final class DeviceTrust: NSObject, URLSessionTaskDelegate, Sendable {
     }
 }
 
+/// Receive bounded chunks on URLSession's serial delegate queue. Returning a
+/// stream of chunks to an async consumer would allow an unbounded write backlog.
+private final class PreviewReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let sink: PreviewSink
+    private let done: AsyncThrowingStream<HTTPURLResponse, Error>.Continuation
+    private var failure: Error?
+
+    init(_ sink: PreviewSink, done: AsyncThrowingStream<HTTPURLResponse, Error>.Continuation) {
+        self.sink = sink
+        self.done = done
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode != 200 { failure = HTTPFailure(status: http.statusCode) }
+            else if http.value(forHTTPHeaderField: "Content-Range") != nil {
+                failure = PaperError("电子纸只返回了部分文件，请重试。")
+            } else if http.expectedContentLength > Int64(sink.limit)
+                        || (http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) ?? 0) > Int64(sink.limit) {
+                failure = PreviewPolicy.tooLarge
+            }
+        } else { failure = PaperError("设备响应无效。") }
+        completionHandler(failure == nil ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard failure == nil else { return }
+        do { try sink.append(data) }
+        catch { failure = error; dataTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let problem = failure ?? error { done.finish(throwing: problem) }
+        else if let http = task.response as? HTTPURLResponse {
+            done.yield(http)
+            done.finish()
+        } else { done.finish(throwing: PaperError("设备没有返回预览。")) }
+    }
+
+    static func receive(_ request: URLRequest, in session: URLSession, sink: PreviewSink) async throws -> Reply {
+        let (responses, done) = AsyncThrowingStream<HTTPURLResponse, Error>.makeStream()
+        let task = session.dataTask(with: request)
+        task.delegate = PreviewReceiver(sink, done: done)
+        task.resume()
+        defer { task.cancel() }
+        for try await http in responses { return Reply(data: Data(), http: http) }
+        throw CancellationError()
+    }
+}
+
 final class Channel: Sendable {
     private let endpoint: String
     private let session: URLSession
@@ -98,7 +149,7 @@ final class Channel: Sendable {
 
     @discardableResult
     func call(_ method: String, _ path: String, cookie: String? = nil, body: Data? = nil,
-              type: String = "application/json", timeout: TimeInterval? = nil) async throws -> Reply {
+              type: String = "application/json", timeout: TimeInterval? = nil, preview: PreviewSink? = nil) async throws -> Reply {
         guard path.hasPrefix("/"), let url = URL(string: endpoint + path) else {
             throw PaperError("设备地址格式不正确。")
         }
@@ -110,6 +161,7 @@ final class Channel: Sendable {
             request.setValue(type, forHTTPHeaderField: "Content-Type")
             request.httpBody = body
         }
+        if let preview { return try await PreviewReceiver.receive(request, in: session, sink: preview) }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw PaperError("设备响应无效。") }
         guard (200..<300).contains(http.statusCode) else { throw HTTPFailure(status: http.statusCode) }

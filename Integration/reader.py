@@ -391,6 +391,21 @@ class Fixture(BaseHTTPRequestHandler):
             return self.reply()
         if path.startswith("/documents/") and path.endswith("/file"):
             key = path.split("/")[2]
+            if cmd == "GET" and key == "declared-large":
+                self.send_response(200)
+                self.send_header("Content-Length", "300000001")
+                self.send_header("Content-Type", "application/pdf")
+                self.end_headers()
+                # Offer only a small prefix, then wait for the client to cancel.
+                self.wfile.write(files["pdf"])
+                self.connection.settimeout(3)
+                try:
+                    self.connection.recv(1)
+                except OSError:
+                    pass
+                return
+            if cmd == "GET" and key == "partial":
+                return self.reply(files["pdf"], code=206, fmt="application/pdf")
             check(key in entries and entries[key]["entry_type"] == "document", 404)
             if cmd == "GET":
                 check(key in files, 404)

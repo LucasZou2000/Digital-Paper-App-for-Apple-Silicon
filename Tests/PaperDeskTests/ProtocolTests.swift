@@ -69,10 +69,14 @@ func loopbackProtocol() async throws {
     }
     async let afterWake = reader.entries()
     async let screen = reader.screenshot()
-    let (refreshed, image) = try await (afterWake, screen)
+    async let preview = reader.preview(sample)
+    let (refreshed, image, mapped) = try await (afterWake, screen, preview)
     #expect(refreshed == all)
     #expect(NSImage(data: image) != nil)
     let file = try await reader.download(sample)
+    #expect(mapped == file)
+    #expect(reader.previews.byteCount == file.count)
+    #expect(PDFDocument(data: mapped)?.pageCount == 1)
     let doc = try #require(PDFDocument(data: file))
     #expect(doc.page(at: 0)?.annotations.count == 1)
     try await reader.open(sample, page: 1)
@@ -83,6 +87,9 @@ func loopbackProtocol() async throws {
     defer { try? FileManager.default.removeItem(at: tmp) }
     try await reader.saveLatest(sample, to: tmp)
     let fresh = try Data(contentsOf: tmp)
+    #expect(reader.previews.byteCount == 0)
+    #expect(try await reader.preview(sample) == fresh)
+    #expect(mapped == file)
     #expect(file != fresh)
     #expect(file.count == fresh.count)
     #expect(PDFDocument(data: fresh)?.page(at: 0)?.annotations.first?.contents == "Fresh ink test note")
@@ -94,4 +101,8 @@ func loopbackProtocol() async throws {
     let remote = try await reader.lookup(path)
     #expect(try await reader.download(remote) == fresh)
     await #expect(throws: PaperError.self) { try await reader.uploadNew(fresh, to: path) }
+    let huge = PaperEntry(id: "declared-large", path: "Document/a.pdf", isFolder: false)
+    await #expect(throws: PaperError.self) { try await reader.preview(huge) }
+    let partial = PaperEntry(id: "partial", path: "Document/b.pdf", isFolder: false)
+    await #expect(throws: HTTPFailure.self) { try await reader.preview(partial) }
 }
