@@ -226,26 +226,24 @@ enum DeskSheet: String, Identifiable {
         }
     }
 
-    func transfer(to target: String) {
-        guard let reader else { return }
-        let files = pending
+    func transfer(_ plan: SendPlan) {
+        let files = plan.uploads
+        guard let reader, !busy, !files.isEmpty, folders.contains(plan.target) else { return }
+        let skipped = plan.items.count - files.count
         sheet = nil
         run("发送 PDF") {
-            var sent = 0, skipped = 0
-            var reserved = Set(self.index.map { $0.path.lowercased() })
             for (n, file) in files.enumerated() {
                 try Task.checkCancellation()
-                let path = target + "/" + file.lastPathComponent
-                self.taskLabel = "发送 \(n+1)/\(files.count) · \(file.lastPathComponent)"
+                let path = plan.target + "/" + file.url.lastPathComponent
+                self.taskLabel = "发送 \(n+1)/\(files.count) · \(file.url.lastPathComponent)"
                 self.progress = Double(n) / Double(files.count)
-                guard reserved.insert(path.lowercased()).inserted else { skipped += 1; continue }
-                try await reader.uploadNew(file, to: path)
-                sent += 1
+                try await reader.uploadNew(file.url, to: path)
             }
+            self.progress = 1
             try await self.reloadRemote(reader)
-            if self.remote != target && self.shelf == .reader { self.clearSelection() }
-            self.remote = target
-            self.notice = "已发送 \(sent) 份，跳过同名 \(skipped) 份"
+            if self.remote != plan.target && self.shelf == .reader { self.clearSelection() }
+            self.remote = plan.target
+            self.notice = "已发送 \(files.count) 份，跳过 \(skipped) 份"
         }
     }
 

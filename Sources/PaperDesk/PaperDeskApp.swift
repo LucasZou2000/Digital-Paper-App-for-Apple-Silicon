@@ -238,6 +238,17 @@ private struct ShelfView: View {
                     return .handled
                 }
             }
+            if desk.shelf == .local && desk.connected {
+                let pdfs = files.filter { !$0.isFolder }
+                if !pdfs.isEmpty {
+                    Button {
+                        desk.accept(pdfs.map { URL(fileURLWithPath: $0.path) }, send: true)
+                    } label: {
+                        Label("发送列表中的 \(pdfs.count) 份 PDF…", systemImage: "arrow.up.doc")
+                    }
+                    .disabled(desk.busy).help("仅检查当前列表中的 PDF，不包含子文件夹")
+                }
+            }
             Divider()
             HStack {
                 Circle().fill(desk.connected ? Color.green : .secondary.opacity(0.6)).frame(width: 7, height: 7)
@@ -276,12 +287,23 @@ private struct StartView: View {
         VStack(spacing: 22) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 108, height: 108)
             VStack(spacing: 9) {
-                Text(ready ? desk.folderName : "PaperDesk")
+                Text(ready ? desk.folderName : (remote ? "连接电子纸" : "PaperDesk"))
                     .font(.system(size: 27, weight: .semibold, design: .rounded)).lineLimit(2)
+                if ready {
+                    let items = desk.files
+                    let pdfs = items.filter { !$0.isFolder }
+                    let bytes = pdfs.compactMap(\.size).reduce(0, +)
+                    Text("\(pdfs.count) 份 PDF · \(items.count - pdfs.count) 个文件夹" +
+                         (bytes > 0 ? " · " + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) : ""))
+                        .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                }
                 Text(subtitle).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
             HStack(spacing: 12) {
-                if remote && desk.connected {
+                if remote && !desk.connected {
+                    Button("连接电子纸…") { desk.sheet = .connect }.buttonStyle(.borderedProminent)
+                    Button("返回本机") { desk.shelf = .local }
+                } else if remote {
                     Button("发送 PDF…") { desk.choosePDFs(send: true) }.buttonStyle(.borderedProminent)
                     Button("同步文件夹…") { desk.sheet = .sync }
                 } else {
@@ -297,6 +319,7 @@ private struct StartView: View {
     }
 
     private var subtitle: String {
+        if remote && !ready { return "解锁 Digital Paper，连接后可查看文档、取回批注或投屏。" }
         if !ready { return "在 Mac 上阅读 PDF，连接电子纸后同步手写批注与共享画面。" }
         if remote { return "在侧栏选择文档预览，或拖入 PDF 发送到此目录。" }
         return "在侧栏选择 PDF 预览，点击文件夹浏览其中的文档。"
