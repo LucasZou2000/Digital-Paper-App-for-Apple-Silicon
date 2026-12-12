@@ -169,7 +169,7 @@ struct SyncView: View {
                 let work = Task.detached(priority: .userInitiated) { try scope.plan(entries: entries) }
                 let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
                 try Task.checkCancellation()
-                desk.index = entries
+                desk.replaceIndex(entries)
                 changes = result
                 plan = scope
             } catch { failure = error.localizedDescription }

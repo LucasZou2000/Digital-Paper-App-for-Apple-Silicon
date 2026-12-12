@@ -84,7 +84,7 @@ struct LibraryView: View {
                 Group {
                     if let file = desk.current, !file.isFolder {
                         Preview(entry: file, device: desk.shelf == .reader ? desk.reader : nil)
-                            .id(file.id)
+                            .id("\(desk.previewVersion):\(file.id)")
                     } else { StartView() }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 if desk.busy || !desk.notice.isEmpty {
@@ -182,7 +182,7 @@ private struct ShelfView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField(desk.shelf == .reader ? "搜索此文件夹和子目录" : "搜索当前目录", text: $desk.query)
-                    .textFieldStyle(.plain).onChange(of: desk.query) { desk.selected = nil }
+                    .textFieldStyle(.plain)
                 if !desk.query.isEmpty {
                     Button { desk.query = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
                 }
@@ -200,7 +200,7 @@ private struct ShelfView: View {
                 }
                 Button { desk.refresh() } label: { Image(systemName: "arrow.clockwise") }
                     .disabled(desk.busy || (desk.shelf == .local ? desk.directory == nil : !desk.connected))
-                    .keyboardShortcut("r").help("刷新")
+                    .keyboardShortcut("r").help("刷新目录并重新读取所选 PDF（⌘R）")
             }.buttonStyle(.borderless).padding(.horizontal, 16).frame(height: 27)
             let files = desk.files
             if files.isEmpty {
