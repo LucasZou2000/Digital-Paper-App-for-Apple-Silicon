@@ -12,6 +12,18 @@ struct SyncAction: Identifiable, Sendable {
     fileprivate let scope: FolderSync
 }
 
+struct SyncReport: Sendable {
+    var uploaded = 0
+    var downloaded = 0
+    var saved = 0
+    var unchanged = 0
+    var backupFolder: URL?
+
+    var summary: String {
+        "已发送 \(uploaded) · 取回 \(downloaded) · 新备份 \(saved) · 已有相同内容 \(unchanged)"
+    }
+}
+
 /// Additive sync. An existing document is never a write target, on either side.
 struct FolderSync: Sendable, Equatable {
     let local: URL
@@ -119,10 +131,12 @@ struct FolderSync: Sendable, Equatable {
     }
 
     /// The upload callback must also reject names created on the device since planning.
+    @discardableResult
     func run(_ actions: [SyncAction],
              download: @Sendable (PaperEntry) async throws -> Data,
              upload: @Sendable (URL, String) async throws -> Void,
-             progress: @Sendable (Int, String) async -> Void) async throws {
+             progress: @Sendable (Int, String) async -> Void) async throws -> SyncReport {
+        var report = SyncReport()
         var stamps = try loadManifest()
         let date = Date().ISO8601Format().replacingOccurrences(of: ":", with: "-")
         let batch = "\(Self.backups)/\(date) \(UUID().uuidString.prefix(8))"
@@ -142,15 +156,21 @@ struct FolderSync: Sendable, Equatable {
                     guard try fileHash(file) == original else { throw SyncError("本地文件有变化，请重新预览：\(path)") }
                     if original != digest {
                         if let old = stamps[key], old.remoteHash == digest, old.backup != nil, try isPreserved(old) {
+                            report.unchanged += 1
                             backup = old.backup
                         } else {
                             let version = batch + "/" + path
                             try pdf.write(to: child(version, createParents: true), options: .withoutOverwriting)
+                            report.saved += 1
+                            report.backupFolder = local.appendingPathComponent(batch, isDirectory: true)
                             backup = version
                         }
+                    } else {
+                        report.unchanged += 1
                     }
                 } else {
                     try pdf.write(to: file, options: .withoutOverwriting)
+                    report.downloaded += 1
                 }
                 stamps[key] = Stamp(id: entry.id, modified: entry.modified, size: entry.size,
                                     localHash: action.localHash ?? digest, remoteHash: digest, backup: backup)
@@ -160,9 +180,11 @@ struct FolderSync: Sendable, Equatable {
                 let file = try child(path)
                 guard try fileHash(file) == action.localHash else { throw SyncError("本地文件有变化，请重新预览：\(path)") }
                 try await upload(file, remote + "/" + path)
+                report.uploaded += 1
             }
             await progress(index + 1, path)
         }
+        return report
     }
 
     private func isPreserved(_ stamp: Stamp) throws -> Bool {

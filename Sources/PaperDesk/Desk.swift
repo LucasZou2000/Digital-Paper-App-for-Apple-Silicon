@@ -28,7 +28,8 @@ enum DeskSheet: String, Identifiable {
     @Published var error: String?
     @Published var taskLabel = ""
     @Published var progress: Double?
-    @Published var notice = ""
+    @Published var notice = "" { didSet { backupFolder = nil } }
+    @Published private(set) var backupFolder: URL?
     @Published var pending: [URL] = []
     @Published var sharing = false
 
@@ -181,17 +182,17 @@ enum DeskSheet: String, Identifiable {
         replaceIndex(entries)
     }
 
-    func replaceIndex(_ entries: [PaperEntry]) {
+    func replaceIndex(_ entries: [PaperEntry], reloadPreview: Bool = true) {
         index = entries
         if !folders.contains(remote) { remote = "Document" }
-        if shelf == .reader { refreshSelection() }
+        if shelf == .reader { refreshSelection(reloadPreview: reloadPreview) }
     }
 
-    private func refreshSelection() {
+    private func refreshSelection(reloadPreview: Bool = true) {
         guard let selected else { return }
         if files.contains(where: { $0.id == selected }) {
             // Re-read even if the firmware kept the same timestamp after writing ink.
-            previewVersion += 1
+            if reloadPreview { previewVersion += 1 }
         } else {
             self.selected = nil
         }
@@ -266,18 +267,19 @@ enum DeskSheet: String, Identifiable {
         sheet = nil
         run("同步文件夹") {
             self.progress = 0
-            try await plan.run(actions, download: { try await reader.download($0) },
+            let report = try await plan.run(actions, download: { try await reader.download($0) },
                                upload: { try await reader.uploadNew($0, to: $1) },
                                progress: { [weak self] count, name in
                 await self?.updateProgress(count, actions.count, name)
             })
+            self.notice = report.summary
+            self.backupFolder = report.backupFolder
             self.taskLabel = "刷新文件列表"
             try await self.reloadRemote(reader)
             if let dir = self.directory {
                 self.localFiles = try PaperEntry.localContents(dir)
                 if self.shelf == .local { self.refreshSelection() }
             }
-            self.notice = "同步完成 · 已处理 \(actions.count) 项"
         }
     }
 

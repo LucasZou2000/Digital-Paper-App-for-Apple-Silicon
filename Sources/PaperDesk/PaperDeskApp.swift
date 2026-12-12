@@ -100,6 +100,11 @@ struct LibraryView: View {
                         } else {
                             Text(desk.notice).lineLimit(1).truncationMode(.middle)
                             Spacer()
+                            if let folder = desk.backupFolder {
+                                Button("查看新备份") {
+                                    NSWorkspace.shared.activateFileViewerSelecting([folder])
+                                }.help(folder.path)
+                            }
                             Button { desk.notice = "" } label: { Image(systemName: "xmark") }
                                 .buttonStyle(.plain).help("关闭提示")
                         }
