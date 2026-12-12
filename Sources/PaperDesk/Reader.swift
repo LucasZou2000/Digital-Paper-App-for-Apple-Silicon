@@ -160,7 +160,7 @@ actor Reader {
         let latest = try await lookup(file.path)
         guard latest.id == file.id else { throw PaperError("电子纸上的文档已更换，请先刷新。") }
         let bytes = try await download(latest)
-        previews.clear()
+        previews.invalidate(file.id)
         try Task.checkCancellation()
         try bytes.write(to: url, options: .withoutOverwriting)
     }

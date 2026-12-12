@@ -65,7 +65,7 @@ final class PreviewCache: @unchecked Sendable {
     private let limit: Int
     private var recent: [Item] = [] // least recently used first
     private var stored = 0
-    private var incoming: (id: UUID, file: PreviewFile)?
+    private var incoming: (id: UUID, file: PreviewFile, cacheID: String?)?
 
     init(limit: Int = PreviewPolicy.limit) {
         self.limit = min(PreviewPolicy.limit, max(0, limit))
@@ -81,22 +81,33 @@ final class PreviewCache: @unchecked Sendable {
         }
     }
 
+    /// Saving a fresh copy should not interrupt the PDF being read. A response
+    /// already in flight for this ID may finish, but must not refill the cache.
+    func invalidate(_ id: String) {
+        lock.withLock {
+            if incoming?.cacheID == id { incoming?.cacheID = nil }
+            if let i = recent.firstIndex(where: { $0.entry.id == id }) {
+                stored -= recent.remove(at: i).bytes.count
+            }
+        }
+    }
+
     func load(_ entry: PaperEntry, fetch: (PreviewSink) async throws -> Void) async throws -> Data {
-        try Task.checkCancellation()
         guard (entry.size ?? 0) <= Int64(limit) else { throw PreviewPolicy.tooLarge }
+        let stamped = entry.modified?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         let ticket = UUID()
         if let hit = try lock.withLock({ () throws -> Data? in
+            try Task.checkCancellation()
             incoming = nil
             if let i = recent.firstIndex(where: { $0.entry.id == entry.id }) {
                 let item = recent.remove(at: i)
-                if item.entry == entry, entry.size == Int64(item.bytes.count),
-                   let date = entry.modified, !date.trimmingCharacters(in: .whitespaces).isEmpty {
+                if stamped, item.entry == entry, entry.size == Int64(item.bytes.count) {
                     recent.append(item)
                     return item.bytes
                 }
                 stored -= item.bytes.count
             }
-            incoming = (ticket, try PreviewFile())
+            incoming = (ticket, try PreviewFile(), stamped ? entry.id : nil)
             return nil
         }) { return hit }
 
@@ -112,15 +123,15 @@ final class PreviewCache: @unchecked Sendable {
             }
         }
         try await fetch(sink)
-        try Task.checkCancellation()
         return try lock.withLock {
+            try Task.checkCancellation()
             guard let file = incoming?.file, incoming?.id == ticket else { throw CancellationError() }
             let bytes = try file.finish()
-            incoming = nil
-            if let date = entry.modified, !date.isEmpty, entry.size == Int64(bytes.count) {
+            if incoming?.cacheID == entry.id, entry.size == Int64(bytes.count) {
                 recent.append(Item(entry: entry, bytes: bytes))
                 stored += bytes.count
             }
+            incoming = nil
             return bytes
         }
     }

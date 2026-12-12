@@ -84,4 +84,24 @@ struct PreviewCacheTests {
         }
         #expect(cache.byteCount == 0)
     }
+
+    @Test func savingACopyOnlyInvalidatesTheMatchingDocument() async throws {
+        let cache = PreviewCache(limit: pdf.count * 3)
+        _ = try await cache.load(entry("a")) { try $0.append(pdf) }
+        _ = try await cache.load(entry("b")) { sink in
+            try sink.append(pdf.prefix(7))
+            cache.invalidate("a")
+            try sink.append(pdf.dropFirst(7))
+        }
+        #expect(cache.byteCount == pdf.count)
+        _ = try await cache.load(entry("b")) { _ in Issue.record("Unrelated preview was lost") }
+        let result = try await cache.load(entry("a")) { sink in
+            cache.invalidate("a")
+            try sink.append(pdf)
+        }
+        #expect(result == pdf)
+        #expect(cache.byteCount == pdf.count)
+        _ = try await cache.load(entry("a", " \n")) { try $0.append(pdf) }
+        #expect(cache.byteCount == pdf.count)
+    }
 }
