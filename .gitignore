@@ -9,3 +9,5 @@ dist/
 *.p12
 *.key
 .env
+.venv/
+__pycache__/

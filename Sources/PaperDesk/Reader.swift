@@ -1,0 +1,183 @@
+import Foundation
+
+// Endpoint and message conventions follow dpt-rp1-py (see THIRD_PARTY_NOTICES.md).
+actor Registration {
+    private let http: Channel
+    private var pending: PairingExchange?
+
+    init(_ address: ReaderAddress) { http = Channel(address) }
+
+    func serialNumber() async throws -> String {
+        struct Info: Decodable { let serial_number: String }
+        let reply = try await http.call("GET", "/register/information", timeout: 7)
+        let serial = try reply.decoded(Info.self).serial_number
+        guard !serial.isEmpty, serial.count <= 128 else { throw PaperError("没有收到电子纸的设备编号。") }
+        return serial
+    }
+
+    func begin() async throws {
+        await cancel()
+        do {
+            let pin = try await http.call("POST", "/register/pin").decoded([String: String].self)
+            var exchange = try PairingExchange(pinReply: pin)
+            let reply = try await http.call("POST", "/register/hash", body: JSONEncoder().encode(exchange.hashRequest))
+            try exchange.validate(hashReply: reply.decoded([String: String].self))
+            pending = exchange
+        } catch {
+            await cancel()
+            throw error
+        }
+    }
+
+    func complete(pin: String) async throws -> PaperIdentity {
+        guard var exchange = pending else { throw PaperError("请先请求配对码。") }
+        pending = nil
+        do {
+            let message = try exchange.certificateRequest(pin: pin)
+            let reply = try await http.call("POST", "/register/ca", body: JSONEncoder().encode(message))
+            let result = try exchange.finish(certificateReply: reply.decoded([String: String].self))
+            try await http.call("POST", "/register", body: JSONEncoder().encode(result.request))
+            await cancel()
+            return result.identity
+        } catch {
+            await cancel()
+            throw error
+        }
+    }
+
+    func cancel() async {
+        pending = nil
+        _ = try? await http.call("PUT", "/register/cleanup", timeout: 4)
+    }
+}
+
+actor Reader {
+    private let http: Channel
+    private let identity: PaperIdentity
+    private var cookie: String?
+    private var pngOnly = false
+
+    init(_ address: ReaderAddress, identity: PaperIdentity) {
+        self.identity = identity
+        http = Channel(address, certificate: identity.certificate)
+    }
+
+    func authenticate() async throws {
+        struct Challenge: Decodable { let nonce: String }
+        let challenge = try await http.call("GET", "/auth/nonce/\(identity.clientID)").decoded(Challenge.self)
+        let body = ["client_id": identity.clientID, "nonce_signed": try identity.signature(for: challenge.nonce)]
+        let response = try await http.call("PUT", "/auth", body: JSONEncoder().encode(body))
+        cookie = try Wire.sessionCookie(from: response.http.value(forHTTPHeaderField: "Set-Cookie"))
+    }
+
+    @discardableResult
+    private func send(_ method: String, _ path: String, body: Data? = nil, type: String = "application/json",
+                      timeout: TimeInterval? = nil) async throws -> Reply {
+        guard let cookie else { throw PaperError("请先连接电子纸。") }
+        try Task.checkCancellation()
+        return try await http.call(method, path, cookie: cookie, body: body, type: type, timeout: timeout)
+    }
+
+    func entries() async throws -> [PaperEntry] {
+        let all = try await send("GET", "/documents2?entry_type=all").decoded(EntryList.self)
+        var items = all.entries
+        if all.truncated {
+            // Some firmware truncates a large flat list. Never plan a sync against a partial result.
+            let root = try await lookup("Document")
+            items = [root]
+            var pending = [root.id]
+            var seen: Set<String> = [root.id]
+            while let id = pending.popLast() {
+                let children = try await send("GET", "/folders/\(id)/entries2").decoded(EntryList.self)
+                guard !children.truncated else { throw PaperError("设备没有返回完整目录，已停止读取。") }
+                for child in children.entries {
+                    guard seen.insert(child.id).inserted else { throw PaperError("设备返回了重复的目录项。") }
+                    items.append(child)
+                    if child.isFolder { pending.append(child.id) }
+                }
+            }
+        }
+        guard Set(items.map(\.path)).count == items.count, Set(items.map(\.id)).count == items.count else {
+            throw PaperError("设备目录中出现重名或重复编号，请刷新后重试。")
+        }
+        return items.filter { $0.path != "Document" }
+    }
+
+    func lookup(_ path: String) async throws -> PaperEntry {
+        guard PaperEntry.validPath(path) else { throw PaperError("电子纸路径不合法。") }
+        let reply = try await send("GET", "/resolve/entry/path/" + Wire.encode(path))
+        let result = try reply.decoded(PaperEntry.self)
+        guard result.path == path else { throw PaperError("设备返回的路径不匹配，操作已停止。") }
+        return result
+    }
+
+    func download(_ file: PaperEntry) async throws -> Data {
+        guard !file.isFolder, PaperEntry.validID(file.id) else { throw PaperError("请选择 PDF 文件。") }
+        let data = try await send("GET", "/documents/\(file.id)/file", timeout: 90).data
+        try Wire.validatePDF(data)
+        return data
+    }
+
+    func open(_ file: PaperEntry, page: Int) async throws {
+        guard !file.isFolder, page >= 1 else { throw PaperError("请选择 PDF 页面。") }
+        let json = try JSONSerialization.data(withJSONObject: ["document_id": file.id, "page": page])
+        try await send("PUT", "/viewer/controls/open2", body: json)
+    }
+
+    func screenshot() async throws -> Data {
+        if !pngOnly {
+            do {
+                return try await send("GET", "/system/controls/screen_shot2?query=jpeg", timeout: 8).data
+            } catch let failure as HTTPFailure where [400, 404, 405, 501].contains(failure.status) {
+                pngOnly = true
+            }
+        }
+        return try await send("GET", "/system/controls/screen_shot", timeout: 8).data
+    }
+
+    @discardableResult
+    func ensureFolder(_ path: String) async throws -> PaperEntry {
+        guard PaperEntry.validPath(path) else { throw PaperError("不能创建这个文件夹。") }
+        do {
+            let entry = try await lookup(path)
+            guard entry.isFolder else { throw PaperError("同名文档占用了文件夹路径。") }
+            return entry
+        } catch let e as HTTPFailure where e.status == 404 && path != "Document" {
+            let parent = try await ensureFolder((path as NSString).deletingLastPathComponent)
+            let fields = ["folder_name": (path as NSString).lastPathComponent.precomposedStringWithCanonicalMapping,
+                          "parent_folder_id": parent.id]
+            try await send("POST", "/folders2", body: JSONEncoder().encode(fields))
+            let entry = try await lookup(path)
+            guard entry.isFolder else { throw PaperError("未能在设备上创建目录。") }
+            return entry
+        }
+    }
+
+    // Never PUT to an ID resolved from an existing path. The file may contain handwritten notes.
+    func uploadNew(_ url: URL, to path: String) async throws {
+        struct Created: Decodable { let document_id: String }
+        guard PaperEntry.validPath(path), path.lowercased().hasSuffix(".pdf"), url.isFileURL,
+              try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]).isRegularFile == true,
+              try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+            throw PaperError("只能发送本机的 PDF 文件。")
+        }
+        let pdf = try Data(contentsOf: url)
+        try Wire.validatePDF(pdf)
+        let name = (path as NSString).lastPathComponent.precomposedStringWithCanonicalMapping
+        let folder = try await ensureFolder((path as NSString).deletingLastPathComponent)
+        do {
+            _ = try await lookup(path)
+            throw PaperError("电子纸已有「\(name)」，未覆盖。请更名后重试。")
+        } catch let failure as HTTPFailure where failure.status == 404 {
+            // A confirmed missing path is the only reason to create a document.
+        }
+        let boundary = "PaperDesk-\(UUID().uuidString)"
+        let data = Wire.multipart(filename: name, pdf: pdf, boundary: boundary)
+        let fields = ["file_name": name, "parent_folder_id": folder.id, "document_source": ""]
+        let record = try await send("POST", "/documents2", body: JSONEncoder().encode(fields))
+        let id = try record.decoded(Created.self).document_id
+        guard PaperEntry.validID(id) else { throw PaperError("设备未返回有效的新文件编号。") }
+        try await send("PUT", "/documents/\(id)/file", body: data,
+                       type: "multipart/form-data; boundary=\(boundary)", timeout: 90)
+    }
+}
