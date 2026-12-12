@@ -1,31 +1,71 @@
 import SwiftUI
 
+/// A single SwiftUI Window can be destroyed on close. Its open action must survive
+/// the view, including when the presentation is the only remaining window.
+@MainActor final class LibraryWindows: NSObject, NSApplicationDelegate {
+    static let id = "library"
+    var openWindow: OpenWindowAction?
+
+    func showLibrary() {
+        if let window = NSApp.windows.first(where: {
+            $0.identifier?.rawValue == Self.id && ($0.isVisible || $0.isMiniaturized)
+        }) {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow?(id: Self.id)
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard openWindow != nil else { return true }
+        showLibrary()
+        return false
+    }
+}
+
 @main
 struct PaperDeskApp: App {
+    @NSApplicationDelegateAdaptor(LibraryWindows.self) private var windows
+    @Environment(\.openWindow) private var openWindow
     @StateObject private var desk = Desk()
 
     var body: some Scene {
-        Window("PaperDesk", id: "library") {
+        Window("PaperDesk", id: LibraryWindows.id) {
             LibraryView()
                 .environmentObject(desk)
                 .tint(Color(red: 0.04, green: 0.47, blue: 0.45))
-                .onOpenURL { url in desk.accept([url]) }
+                .onAppear {
+                    windows.openWindow = openWindow
+                    #if PAPERDESK_WINDOW_TEST
+                    WindowTest.start(desk, openWindow)
+                    #endif
+                }
+                .onOpenURL { url in
+                    windows.showLibrary()
+                    desk.accept([url])
+                }
         }
         .defaultSize(width: 1130, height: 775)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("打开 PDF…") { desk.choosePDFs(send: false) }.keyboardShortcut("o")
-                Button("打开文件夹…") { desk.chooseFolder() }.keyboardShortcut("o", modifiers: [.command, .shift])
+                Button("显示文库") { windows.showLibrary() }.keyboardShortcut("1")
                 Divider()
-                Button("发送 PDF…") { desk.choosePDFs(send: true) }
-                    .keyboardShortcut("u").disabled(!desk.connected || desk.busy)
-                Button("同步文件夹…") { desk.sheet = .sync }
-                    .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!desk.connected || desk.busy)
+                Button("打开 PDF…") { windows.showLibrary(); desk.choosePDFs(send: false) }
+                    .keyboardShortcut("o").disabled(desk.busy || desk.sheet != nil)
+                Button("打开文件夹…") { windows.showLibrary(); desk.chooseFolder() }
+                    .keyboardShortcut("o", modifiers: [.command, .shift]).disabled(desk.busy || desk.sheet != nil)
+                Divider()
+                Button("发送 PDF…") { windows.showLibrary(); desk.choosePDFs(send: true) }
+                    .keyboardShortcut("u").disabled(!desk.connected || desk.busy || desk.sheet != nil)
+                Button("同步文件夹…") { windows.showLibrary(); desk.sheet = .sync }
+                    .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!desk.connected || desk.busy || desk.sheet != nil)
             }
         }
 
         Window("电子纸投屏", id: "presentation") {
             Presentation().environmentObject(desk)
+                .onAppear { windows.openWindow = openWindow }
         }
         .defaultSize(width: 700, height: 850)
     }
@@ -110,7 +150,7 @@ struct LibraryView: View {
             return true
         } isTargeted: { targeted = $0 }
         .onAppear {
-            if desk.directory == nil, let path = UserDefaults.standard.string(forKey: "library"),
+            if desk.shelf == .local, desk.directory == nil, let path = UserDefaults.standard.string(forKey: "library"),
                FileManager.default.fileExists(atPath: path) {
                 desk.showLocal(URL(fileURLWithPath: path, isDirectory: true))
             }
