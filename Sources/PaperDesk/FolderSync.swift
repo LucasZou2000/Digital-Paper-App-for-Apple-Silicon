@@ -5,6 +5,8 @@ struct SyncAction: Identifiable, Sendable {
     let kind: Kind
     let relativePath: String
     var id: String { relativePath }
+    var localPath: String? { localHash == nil ? nil : relativePath }
+    var readerPath: String? { entry.map { String($0.path.dropFirst(scope.remote.count + 1)) } }
 
     fileprivate let entry: PaperEntry?
     fileprivate let localHash: String?
