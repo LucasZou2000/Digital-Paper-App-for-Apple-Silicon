@@ -1,5 +1,6 @@
 import SwiftUI
 import PDFKit
+import CryptoKit
 
 private struct PDFSurface: NSViewRepresentable {
     let pdf: PDFView
@@ -55,6 +56,12 @@ struct Preview: View {
     @ViewState private var reload = 0
     @ViewState private var bookmarks = false
 
+    private var positionKey: String {
+        let scope = device == nil ? "mac" : desk.deviceID
+        let identity = Data((scope + "\0" + entry.id).utf8)
+        return "page." + Data(SHA256.hash(data: identity)).base64EncodedString()
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
@@ -99,6 +106,7 @@ struct Preview: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .PDFViewPageChanged, object: pages.view)) { _ in
             pages.update()
+            if ready { UserDefaults.standard.set(pages.index, forKey: positionKey) }
         }
         .task(id: reload) { await load() }
     }
@@ -150,8 +158,12 @@ struct Preview: View {
             guard let doc, !doc.isLocked, doc.pageCount > 0 else {
                 throw PaperError("PDF 受密码保护或无法预览。")
             }
+            let saved = UserDefaults.standard.integer(forKey: positionKey)
             pages.view.document = doc
             pages.view.autoScales = true
+            if saved > 1, saved <= doc.pageCount, let last = doc.page(at: saved - 1) {
+                pages.view.go(to: last)
+            }
             pages.update()
             ready = true
         } catch { if !Task.isCancelled { failure = error.localizedDescription } }

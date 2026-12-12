@@ -45,6 +45,11 @@ func loopbackProtocol() async throws {
     await #expect(throws: (any Error).self) { try await setup.complete(pin: "9999") }
     try await setup.begin()
     let identity = try await setup.complete(pin: "1234")
+    // A replaced certificate must not inherit access from another URLSession.
+    let unrelated = PaperIdentity(clientID: identity.clientID, privateKey: identity.privateKey,
+                                  certificate: Data([0x00]))
+    let untrusted = Reader(address, identity: unrelated)
+    await #expect(throws: (any Error).self) { try await untrusted.authenticate() }
     let reader = Reader(address, identity: identity)
     try await reader.authenticate()
     let all = try await reader.entries()

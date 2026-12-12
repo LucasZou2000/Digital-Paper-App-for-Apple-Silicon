@@ -54,6 +54,15 @@ import PDFKit
     #expect(pdf.currentPage != nil)
     #expect(pdf.visiblePages.count > 0)
     #expect(pdf.bounds.width > 0 && pdf.scaleFactor > 0)
+    if let last = pdf.document?.page(at: doc.pageCount - 1) {
+        pdf.go(to: last)
+        for _ in 0..<30 {
+            if pdf.visiblePages.contains(last) { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        print("Final navigation", pdf.visiblePages.compactMap { pdf.document?.index(for: $0) })
+        #expect(pdf.visiblePages.contains(last))
+    }
     if let root = doc.outlineRoot, root.numberOfChildren > 0 {
         let rows = Bookmark.collect(root)
         #expect(rows.count >= root.numberOfChildren)
@@ -69,4 +78,17 @@ import PDFKit
         try bytes.write(to: URL(fileURLWithPath: folder).appendingPathComponent("page-\(i+1).png"))
     }
     print("PDFKit rendered \(doc.pageCount)-page document, \(desk.files.count) library entries")
+}
+
+// Read-only planning benchmark for an opt-in local tree. No upload closure is invoked.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PAPERDESK_TEST_TREE"] != nil))
+func planLibrary() throws {
+    let path = try #require(ProcessInfo.processInfo.environment["PAPERDESK_TEST_TREE"])
+    let local = URL(fileURLWithPath: path, isDirectory: true)
+    let plan = FolderSync(local: local, remote: "Document/Check", deviceID: "dry-run")
+    let actions = try plan.plan(entries: [])
+    #expect(!actions.isEmpty)
+    #expect(actions.allSatisfy { $0.kind == .upload })
+    #expect(Set(actions.map(\.relativePath)).count == actions.count)
+    print("Prepared \(actions.count) distinct paths without transferring any files")
 }

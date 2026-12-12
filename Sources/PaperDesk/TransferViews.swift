@@ -143,7 +143,7 @@ struct SyncView: View {
         }
         .padding(24).frame(width: 550)
         .onAppear {
-            let old = UserDefaults.standard.dictionary(forKey: "syncFolders") as? [String: String]
+            let old = UserDefaults.standard.dictionary(forKey: desk.syncSettingsKey) as? [String: String]
             local = old?["local"].map { URL(fileURLWithPath: $0, isDirectory: true) } ?? desk.directory
             remote = old?["remote"].flatMap { desk.folders.contains($0) ? $0 : nil } ?? desk.remote
         }
@@ -151,7 +151,7 @@ struct SyncView: View {
     }
 
     private func remember(_ sync: FolderSync) {
-        UserDefaults.standard.set(["local": sync.local.path, "remote": sync.remote], forKey: "syncFolders")
+        UserDefaults.standard.set(["local": sync.local.path, "remote": sync.remote], forKey: desk.syncSettingsKey)
     }
 
     private func compare() {

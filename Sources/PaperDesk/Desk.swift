@@ -1,4 +1,5 @@
 import SwiftUI
+import CryptoKit
 import UniformTypeIdentifiers
 import PDFKit
 
@@ -33,10 +34,13 @@ enum DeskSheet: String, Identifiable {
     private var job: Task<Void, Never>?
     var busy: Bool { job != nil }
     var connected: Bool { reader != nil }
+    var syncSettingsKey: String {
+        "sync." + Data(SHA256.hash(data: Data(deviceID.utf8))).base64EncodedString()
+    }
     var destination: String { remote == "Document" ? "电子纸" : (remote as NSString).lastPathComponent }
     var folderName: String { shelf == .local ? (directory?.lastPathComponent ?? "本机") : destination }
     var folders: [String] { ["Document"] + index.filter(\.isFolder).map(\.path).sorted() }
-    var canGoUp: Bool { shelf == .reader ? remote != "Document" : directory != localRoot }
+    var canGoUp: Bool { shelf == .reader ? remote != "Document" : directory?.path != localRoot?.path }
 
     var files: [PaperEntry] {
         let items = shelf == .local ? localFiles : index.filter {
