@@ -107,6 +107,7 @@ struct ConnectView: View {
         .padding(26).frame(width: 460)
         .onAppear { host = lastHost; discovery.start() }
         .onDisappear {
+            job?.cancel()
             discovery.stop()
             if let pairing { Task { await pairing.cancel() } }
             pin = ""
@@ -126,6 +127,7 @@ struct ConnectView: View {
                     pin = ""
                     pairing = nil
                     identity = try await registration.complete(pin: code)
+                    try Task.checkCancellation()
                     if remember { try IdentityStore.save(identity, for: serial) }
                 } else {
                     let registration = Registration(address)
@@ -143,6 +145,7 @@ struct ConnectView: View {
                 }
                 let reader = Reader(address, identity: identity)
                 try await reader.authenticate()
+                try Task.checkCancellation()
                 let items = try await reader.entries()
                 try Task.checkCancellation()
                 if remember { lastHost = host }

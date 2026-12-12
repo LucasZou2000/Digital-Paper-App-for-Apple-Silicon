@@ -24,4 +24,5 @@ mkdir -p dist
 ditto -c -k --norsrc --noextattr --keepParent "$app" dist/PaperDesk-arm64.zip
 ditto "$app" dist/PaperDesk.app
 codesign --verify dist/PaperDesk.app
+(cd dist && shasum -a 256 PaperDesk-arm64.zip > SHA256SUMS.txt)
 echo "Built $PWD/dist/PaperDesk.app"

@@ -39,20 +39,48 @@ struct TransferView: View {
     @EnvironmentObject private var desk: Desk
     @Environment(\.dismiss) private var dismiss
     @ViewState private var target = "Document"
+    @ViewState private var preview: SendPlan?
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label("发送 \(desk.pending.count) 份 PDF", systemImage: "arrow.up.doc").font(.title2.bold())
+            Label("发送清单", systemImage: "arrow.up.doc").font(.title2.bold())
             FolderPicker(target: $target)
-            List(desk.pending, id: \.self) { file in
-                Label(file.lastPathComponent, systemImage: "doc").lineLimit(1).help(file.path)
-            }.frame(height: min(250, CGFloat(30 * desk.pending.count + 24))).border(.quaternary)
+            if let preview, preview.target == target {
+                let uploads = preview.uploads
+                let bytes = uploads.reduce(Int64(0)) { $0 + $1.bytes }
+                Text("发送 \(uploads.count) 份 · \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))　跳过 \(preview.items.count - uploads.count) 份")
+                    .font(.headline)
+                List(preview.items) { item in
+                    HStack {
+                        Label(item.url.lastPathComponent, systemImage: item.skip == nil ? "doc" : "minus.circle")
+                            .lineLimit(1).truncationMode(.middle).help(item.url.path)
+                        Spacer()
+                        Text(item.skip ?? ByteCountFormatter.string(fromByteCount: item.bytes, countStyle: .file))
+                            .foregroundStyle(.secondary)
+                    }
+                }.frame(height: min(250, CGFloat(30 * preview.items.count + 24))).border(.quaternary)
+            } else {
+                ProgressView("检查文件…").frame(maxWidth: .infinity, minHeight: 100)
+            }
             HStack {
-                Text("同名文件自动跳过").foregroundStyle(.secondary)
+                Text("同名文件不会覆盖，已有批注保留。").foregroundStyle(.secondary)
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("发送") { desk.transfer(to: target) }.keyboardShortcut(.defaultAction)
+                Button("发送") {
+                    if let preview, preview.target == target { desk.transfer(preview) }
+                }.keyboardShortcut(.defaultAction)
+                    .disabled(preview?.target != target || preview?.uploads.isEmpty != false || desk.busy)
             }
-        }.padding(24).frame(width: 475).onAppear { target = desk.remote }
+        }.padding(24).frame(width: 510)
+        .onAppear { target = desk.remote }
+        .onDisappear { desk.pending = [] }
+        .task(id: target) {
+            let folder = target, urls = desk.pending, entries = desk.index
+            let result = await Task.detached(priority: .userInitiated) {
+                SendPlan(urls, to: folder, existing: entries)
+            }.value
+            if !Task.isCancelled { preview = result }
+        }
     }
 }
 
@@ -85,6 +113,8 @@ struct SyncView: View {
     @ViewState private var changes: [SyncAction] = []
     @ViewState private var failure: String?
     @ViewState private var scanning: Task<Void, Never>?
+    @ViewState private var excluded = Set<String>()
+    private var selected: [SyncAction] { filtered.filter { !excluded.contains($0.id) } }
     private var filtered: [SyncAction] { onlyBackup ? changes.filter { $0.kind != .upload } : changes }
 
     var body: some View {
@@ -121,6 +151,10 @@ struct SyncView: View {
                 } else {
                     List(filtered) { action in
                         HStack {
+                            Toggle("同步此文件", isOn: Binding(
+                                get: { !excluded.contains(action.id) },
+                                set: { if $0 { excluded.remove(action.id) } else { excluded.insert(action.id) } }
+                            )).labelsHidden().toggleStyle(.checkbox).accessibilityLabel(action.relativePath)
                             Label(action.kind.caption, systemImage: action.kind.icon)
                                 .foregroundStyle(action.kind == .conflict ? Color.orange : Color.accentColor)
                                 .frame(width: 98, alignment: .leading)
@@ -132,18 +166,25 @@ struct SyncView: View {
             HStack {
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
+                if plan != nil && !filtered.isEmpty {
+                    Button(selected.isEmpty ? "全选" : "取消全选") {
+                        let paths = Set(filtered.map(\.id))
+                        if selected.isEmpty { excluded.subtract(paths) } else { excluded.formUnion(paths) }
+                    }.buttonStyle(.link)
+                }
                 Button("预览差异") { compare() }.disabled(scanning != nil || local == nil)
-                Button("执行 \(plan != nil ? filtered.count : 0) 项") {
+                Button("执行 \(plan != nil ? selected.count : 0) 项") {
                     if let plan {
                         remember(plan)
-                        desk.sync(plan, actions: filtered)
+                        desk.sync(plan, actions: selected)
                     }
-                }.buttonStyle(.borderedProminent).disabled(scanning != nil || plan == nil || filtered.isEmpty)
+                }.buttonStyle(.borderedProminent).disabled(scanning != nil || plan == nil || selected.isEmpty)
             }
         }
         .padding(24).frame(width: 550)
         .onAppear {
             let old = UserDefaults.standard.dictionary(forKey: desk.syncSettingsKey) as? [String: String]
+            onlyBackup = old?["direction"] == "pull"
             local = old?["local"].map { URL(fileURLWithPath: $0, isDirectory: true) } ?? desk.directory
             remote = old?["remote"].flatMap { desk.folders.contains($0) ? $0 : nil } ?? desk.remote
         }
@@ -151,7 +192,8 @@ struct SyncView: View {
     }
 
     private func remember(_ sync: FolderSync) {
-        UserDefaults.standard.set(["local": sync.local.path, "remote": sync.remote], forKey: desk.syncSettingsKey)
+        let settings = ["local": sync.local.path, "remote": sync.remote, "direction": onlyBackup ? "pull" : "both"]
+        UserDefaults.standard.set(settings, forKey: desk.syncSettingsKey)
     }
 
     private func compare() {
@@ -160,6 +202,7 @@ struct SyncView: View {
         plan = nil
         failure = nil
         changes = []
+        excluded = []
         scanning = Task {
             defer { scanning = nil }
             do {
@@ -169,7 +212,7 @@ struct SyncView: View {
                 let work = Task.detached(priority: .userInitiated) { try scope.plan(entries: entries) }
                 let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
                 try Task.checkCancellation()
-                desk.index = entries
+                desk.replaceIndex(entries, reloadPreview: false)
                 changes = result
                 plan = scope
             } catch { failure = error.localizedDescription }

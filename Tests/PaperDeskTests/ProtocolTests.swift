@@ -54,6 +54,21 @@ func loopbackProtocol() async throws {
     try await reader.authenticate()
     let all = try await reader.entries()
     let sample = try #require(all.first { $0.name == "sample.pdf" })
+    // A second login expires the first. Commands are never replayed. Concurrent
+    // reads on the original reader must share a single renewal and recover.
+    let second = Reader(address, identity: identity)
+    try await second.authenticate()
+    do {
+        try await reader.open(sample, page: 1)
+        Issue.record("Should not replay a PUT after expiration")
+    } catch let failure as HTTPFailure {
+        #expect(failure.status == 401)
+    }
+    async let afterWake = reader.entries()
+    async let screen = reader.screenshot()
+    let (refreshed, image) = try await (afterWake, screen)
+    #expect(refreshed == all)
+    #expect(NSImage(data: image) != nil)
     let file = try await reader.download(sample)
     let doc = try #require(PDFDocument(data: file))
     #expect(doc.page(at: 0)?.annotations.count == 1)

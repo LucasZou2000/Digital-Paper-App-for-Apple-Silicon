@@ -18,6 +18,10 @@ Scripts/build.sh
 
 普通单元测试无需电子纸。`Scripts/test.sh` 在部分独立命令行工具安装中会显式加载 Swift Testing 宏。构建脚本输出本地临时签名的 `dist/PaperDesk.app` 和 `dist/PaperDesk-arm64.zip`，包含 MIT 许可及第三方声明。
 
+### 窗口回归
+
+登录 Mac 图形桌面后运行 `Scripts/window-test.sh`。脚本在独立的调试进程中创建 SwiftUI 窗口，连续关闭重开三次，检查最小化、仅留投屏窗口、重复唤起、目录和查询保留。它直接调用应用的重开回调，不操作 Dock，也不访问配对凭据。发布构建不含这段测试。手工验收时再点红色关闭按钮，接着点 Dock 图标，确认原文库恢复且没有重复窗口。
+
 ### 在本机模拟设备
 
 需要 Python 3.12 和空闲的本机端口 8080、8443。仅测试辅助程序使用 Python。
@@ -29,7 +33,7 @@ python3 -m pip install -r Integration/requirements.txt
 Scripts/integration.sh
 ```
 
-脚本在回环地址启动临时服务，验证注册消息、错误 PIN、证书限定、RSA 登录、PDF 批注、屏幕取图、打开指定页、中文路径和同名保护。服务数据只保存在内存中，每次重建测试证书，退出时自动停止。本机模拟不代表真实固件兼容。
+脚本在回环地址启动临时服务，验证注册消息、错误 PIN、证书限定、RSA 登录、过期会话并发恢复、禁止重放写入、PDF 批注、屏幕取图、打开指定页、中文路径和同名保护。服务数据只保存在内存中，每次重建测试证书，退出时自动停止。本机模拟不代表真实固件兼容。
 
 可单独运行 `python3 Integration/reader.py` 用界面联调。在测试应用中填 `127.0.0.1`，模拟 PIN 为 `1234`，取消勾选钥匙串保存。只用测试文档。若已保存旧模拟凭据，请使用“重新配对”。按 Ctrl-C 结束模拟器。
 
@@ -41,6 +45,8 @@ Scripts/integration.sh
 PAPERDESK_TEST_PDF="/path/to/example.pdf" PAPERDESK_RENDER_DIR="$(mktemp -d)" Scripts/test.sh --filter renderLibrary
 PAPERDESK_TEST_TREE="/path/to/test-folder" Scripts/test.sh --filter planLibrary
 ```
+
+在第一条命令中可额外设置 `PAPERDESK_TEST_FIND` 为文中存在的词，验证全文查找。自动检查使用 PDFKit 读取实际内容与视图状态，离屏截图可能无法呈现 macOS 的系统材质及所有 PDF 图层。
 
 ### 实机检查建议
 

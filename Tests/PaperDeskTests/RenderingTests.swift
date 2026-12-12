@@ -77,6 +77,17 @@ import PDFKit
         let bytes = try #require(bitmap.representation(using: .png, properties: [:]))
         try bytes.write(to: URL(fileURLWithPath: folder).appendingPathComponent("page-\(i+1).png"))
     }
+    let marked = try await MarkedPage.collect(doc)
+    print("Indexed \(marked.count) pages with annotations")
+    if let term = env["PAPERDESK_TEST_FIND"] {
+        let finder = TextFinder()
+        finder.find(term, in: pdf)
+        for _ in 0..<600 where finder.searching { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(!finder.searching)
+        #expect(finder.count > 0)
+        print("Document search returned \(finder.count) matches")
+        finder.clear()
+    }
     print("PDFKit rendered \(doc.pageCount)-page document, \(desk.files.count) library entries")
 }
 

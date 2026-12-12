@@ -337,6 +337,8 @@ class Fixture(BaseHTTPRequestHandler):
                 dec(body["nonce_signed"]), nonces.pop(uid).encode(), rsaPad.PKCS1v15(), hashes.SHA256()
             )
             cookie = secrets.token_hex(24)
+            # Model a reader that expires the previous session on a fresh sign-in.
+            sessions.clear()
             sessions.add(cookie)
             return self.reply(cookie=cookie)
         check(

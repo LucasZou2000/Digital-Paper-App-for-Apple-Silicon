@@ -87,6 +87,23 @@ final class FolderSyncTests {
         #expect(try Data(contentsOf: local.appendingPathComponent("Test.pdf")) == page)
     }
 
+    @Test func summaryDistinguishesNewBackupsFromIdenticalCopies() async throws {
+        try page.write(to: local.appendingPathComponent("A.pdf"))
+        try ink.write(to: local.appendingPathComponent("B.pdf"))
+        let actions = try sync.plan(entries: [entry("A.pdf"), entry("B.pdf"), entry("C.pdf")])
+        let bytes = ink
+        let report = try await sync.run(actions, download: { _ in bytes }, upload: { _, _ in
+            Issue.record("Unexpected upload")
+        }, progress: { _, _ in })
+        #expect(report.saved == 1)
+        #expect(report.unchanged == 1)
+        #expect(report.downloaded == 1)
+        #expect(report.uploaded == 0)
+        let batch = try #require(report.backupFolder)
+        #expect(try Data(contentsOf: batch.appendingPathComponent("A.pdf")) == ink)
+        #expect(try Data(contentsOf: local.appendingPathComponent("A.pdf")) == page)
+    }
+
     @Test func rejectTraversalLinksAndInterveningWrites() async throws {
         #expect(throws: (any Error).self) { try sync.plan(entries: [entry("../escape.pdf")]) }
         let list = [entry("New/File.pdf")]

@@ -117,3 +117,41 @@ enum Wire {
         }
     }
 }
+
+/// A direct send only includes the reviewed files. A fresh device-side lookup
+/// still guards each creation, even if the directory changed after preview.
+struct SendPlan: Sendable {
+    struct Item: Identifiable, Sendable {
+        let id: Int
+        let url: URL
+        let bytes: Int64
+        let skip: String?
+    }
+
+    let target: String
+    let items: [Item]
+    var uploads: [Item] { items.filter { $0.skip == nil } }
+
+    init(_ urls: [URL], to target: String, existing: [PaperEntry]) {
+        self.target = target
+        let occupied = Set(existing.map { $0.path.lowercased() })
+        var planned = Set<String>()
+        items = urls.enumerated().map { i, url in
+            let path = target + "/" + url.lastPathComponent
+            let key = path.lowercased()
+            let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            let skip: String?
+            if !PaperEntry.validPath(path) || !url.isFileURL || url.pathExtension.lowercased() != "pdf"
+                || info?.isSymbolicLink == true || info?.isRegularFile != true || (info?.fileSize ?? 0) == 0 {
+                skip = "文件不可用"
+            } else if occupied.contains(key) {
+                skip = "设备已有"
+            } else if !planned.insert(key).inserted {
+                skip = "清单重名"
+            } else {
+                skip = nil
+            }
+            return Item(id: i, url: url, bytes: Int64(info?.fileSize ?? 0), skip: skip)
+        }
+    }
+}

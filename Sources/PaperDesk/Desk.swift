@@ -13,7 +13,7 @@ enum DeskSheet: String, Identifiable {
 }
 
 @MainActor final class Desk: ObservableObject {
-    @Published var shelf: Shelf = .local { didSet { clearSelection() } }
+    @Published var shelf: Shelf = .local { didSet { if oldValue != shelf { clearSelection() } } }
     @Published var localRoot: URL?
     @Published var directory: URL?
     @Published var localFiles: [PaperEntry] = []
@@ -22,12 +22,14 @@ enum DeskSheet: String, Identifiable {
     @Published var remote = "Document"
     @Published var index: [PaperEntry] = []
     @Published var selected: String?
-    @Published var query = ""
+    @Published var query = "" { didSet { if oldValue != query { selected = nil } } }
+    @Published private(set) var previewVersion = 0
     @Published var sheet: DeskSheet?
     @Published var error: String?
     @Published var taskLabel = ""
     @Published var progress: Double?
-    @Published var notice = ""
+    @Published var notice = "" { didSet { backupFolder = nil } }
+    @Published private(set) var backupFolder: URL?
     @Published var pending: [URL] = []
     @Published var sharing = false
 
@@ -61,7 +63,8 @@ enum DeskSheet: String, Identifiable {
         query = ""
     }
 
-    func showLocal(_ url: URL, root: Bool = true) {
+    @discardableResult
+    func showLocal(_ url: URL, root: Bool = true) -> Bool {
         do {
             let url = url.standardizedFileURL
             let files = try PaperEntry.localContents(url)
@@ -73,7 +76,11 @@ enum DeskSheet: String, Identifiable {
             clearSelection()
             directory = url
             localFiles = files
-        } catch { self.error = error.localizedDescription }
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
     }
 
     func chooseFolder() {
@@ -102,8 +109,13 @@ enum DeskSheet: String, Identifiable {
             pending = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "pdf" }
             if !pending.isEmpty { sheet = .transfer }
         } else if first.pathExtension.lowercased() == "pdf" {
-            showLocal(first.deletingLastPathComponent())
-            selected = first.standardizedFileURL.path
+            guard showLocal(first.deletingLastPathComponent()) else { return }
+            let path = first.standardizedFileURL.path
+            if localFiles.contains(where: { $0.path == path && !$0.isFolder }) {
+                selected = path
+            } else {
+                error = "无法在所选目录中打开这份 PDF。请确认文件存在且不是隐藏文件或符号链接。"
+            }
         }
     }
 
@@ -149,8 +161,13 @@ enum DeskSheet: String, Identifiable {
     }
 
     func refresh() {
-        if shelf == .local, let dir = directory {
-            showLocal(dir, root: false)
+        if shelf == .local {
+            guard let dir = directory else { return }
+            do {
+                localFiles = try PaperEntry.localContents(dir)
+                refreshSelection()
+                notice = "已刷新本机目录"
+            } catch { self.error = error.localizedDescription }
         } else if let reader {
             run("刷新目录") {
                 try await self.reloadRemote(reader)
@@ -160,9 +177,25 @@ enum DeskSheet: String, Identifiable {
     }
 
     func reloadRemote(_ reader: Reader) async throws {
-        index = try await reader.entries()
+        let entries = try await reader.entries()
+        try Task.checkCancellation()
+        replaceIndex(entries)
+    }
+
+    func replaceIndex(_ entries: [PaperEntry], reloadPreview: Bool = true) {
+        index = entries
         if !folders.contains(remote) { remote = "Document" }
-        if shelf == .reader { clearSelection() }
+        if shelf == .reader { refreshSelection(reloadPreview: reloadPreview) }
+    }
+
+    private func refreshSelection(reloadPreview: Bool = true) {
+        guard let selected else { return }
+        if files.contains(where: { $0.id == selected }) {
+            // Re-read even if the firmware kept the same timestamp after writing ink.
+            if reloadPreview { previewVersion += 1 }
+        } else {
+            self.selected = nil
+        }
     }
 
     func run(_ label: String, action: @escaping @MainActor () async throws -> Void) {
@@ -194,25 +227,24 @@ enum DeskSheet: String, Identifiable {
         }
     }
 
-    func transfer(to target: String) {
-        guard let reader else { return }
-        let files = pending
+    func transfer(_ plan: SendPlan) {
+        let files = plan.uploads
+        guard let reader, !busy, !files.isEmpty, folders.contains(plan.target) else { return }
+        let skipped = plan.items.count - files.count
         sheet = nil
         run("发送 PDF") {
-            var sent = 0, skipped = 0
-            var reserved = Set(self.index.map { $0.path.lowercased() })
             for (n, file) in files.enumerated() {
                 try Task.checkCancellation()
-                let path = target + "/" + file.lastPathComponent
-                self.taskLabel = "发送 \(n+1)/\(files.count) · \(file.lastPathComponent)"
+                let path = plan.target + "/" + file.url.lastPathComponent
+                self.taskLabel = "发送 \(n+1)/\(files.count) · \(file.url.lastPathComponent)"
                 self.progress = Double(n) / Double(files.count)
-                guard reserved.insert(path.lowercased()).inserted else { skipped += 1; continue }
-                try await reader.uploadNew(file, to: path)
-                sent += 1
+                try await reader.uploadNew(file.url, to: path)
             }
+            self.progress = 1
             try await self.reloadRemote(reader)
-            self.remote = target
-            self.notice = "已发送 \(sent) 份，跳过同名 \(skipped) 份"
+            if self.remote != plan.target && self.shelf == .reader { self.clearSelection() }
+            self.remote = plan.target
+            self.notice = "已发送 \(files.count) 份，跳过 \(skipped) 份"
         }
     }
 
@@ -235,15 +267,19 @@ enum DeskSheet: String, Identifiable {
         sheet = nil
         run("同步文件夹") {
             self.progress = 0
-            try await plan.run(actions, download: { try await reader.download($0) },
+            let report = try await plan.run(actions, download: { try await reader.download($0) },
                                upload: { try await reader.uploadNew($0, to: $1) },
                                progress: { [weak self] count, name in
                 await self?.updateProgress(count, actions.count, name)
             })
+            self.notice = report.summary
+            self.backupFolder = report.backupFolder
             self.taskLabel = "刷新文件列表"
             try await self.reloadRemote(reader)
-            if let dir = self.directory { self.localFiles = try PaperEntry.localContents(dir) }
-            self.notice = "同步完成 · 已处理 \(actions.count) 项"
+            if let dir = self.directory {
+                self.localFiles = try PaperEntry.localContents(dir)
+                if self.shelf == .local { self.refreshSelection() }
+            }
         }
     }
 

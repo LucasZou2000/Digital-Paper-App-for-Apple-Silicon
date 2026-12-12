@@ -1,31 +1,71 @@
 import SwiftUI
 
+/// A single SwiftUI Window can be destroyed on close. Its open action must survive
+/// the view, including when the presentation is the only remaining window.
+@MainActor final class LibraryWindows: NSObject, NSApplicationDelegate {
+    static let id = "library"
+    var openWindow: OpenWindowAction?
+
+    func showLibrary() {
+        if let window = NSApp.windows.first(where: {
+            $0.identifier?.rawValue == Self.id && ($0.isVisible || $0.isMiniaturized)
+        }) {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow?(id: Self.id)
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard openWindow != nil else { return true }
+        showLibrary()
+        return false
+    }
+}
+
 @main
 struct PaperDeskApp: App {
+    @NSApplicationDelegateAdaptor(LibraryWindows.self) private var windows
+    @Environment(\.openWindow) private var openWindow
     @StateObject private var desk = Desk()
 
     var body: some Scene {
-        Window("PaperDesk", id: "library") {
+        Window("PaperDesk", id: LibraryWindows.id) {
             LibraryView()
                 .environmentObject(desk)
                 .tint(Color(red: 0.04, green: 0.47, blue: 0.45))
-                .onOpenURL { url in desk.accept([url]) }
+                .onAppear {
+                    windows.openWindow = openWindow
+                    #if PAPERDESK_WINDOW_TEST
+                    WindowTest.start(desk, openWindow)
+                    #endif
+                }
+                .onOpenURL { url in
+                    windows.showLibrary()
+                    desk.accept([url])
+                }
         }
         .defaultSize(width: 1130, height: 775)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("打开 PDF…") { desk.choosePDFs(send: false) }.keyboardShortcut("o")
-                Button("打开文件夹…") { desk.chooseFolder() }.keyboardShortcut("o", modifiers: [.command, .shift])
+                Button("显示文库") { windows.showLibrary() }.keyboardShortcut("1")
                 Divider()
-                Button("发送 PDF…") { desk.choosePDFs(send: true) }
-                    .keyboardShortcut("u").disabled(!desk.connected || desk.busy)
-                Button("同步文件夹…") { desk.sheet = .sync }
-                    .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!desk.connected || desk.busy)
+                Button("打开 PDF…") { windows.showLibrary(); desk.choosePDFs(send: false) }
+                    .keyboardShortcut("o").disabled(desk.busy || desk.sheet != nil)
+                Button("打开文件夹…") { windows.showLibrary(); desk.chooseFolder() }
+                    .keyboardShortcut("o", modifiers: [.command, .shift]).disabled(desk.busy || desk.sheet != nil)
+                Divider()
+                Button("发送 PDF…") { windows.showLibrary(); desk.choosePDFs(send: true) }
+                    .keyboardShortcut("u").disabled(!desk.connected || desk.busy || desk.sheet != nil)
+                Button("同步文件夹…") { windows.showLibrary(); desk.sheet = .sync }
+                    .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!desk.connected || desk.busy || desk.sheet != nil)
             }
         }
 
         Window("电子纸投屏", id: "presentation") {
             Presentation().environmentObject(desk)
+                .onAppear { windows.openWindow = openWindow }
         }
         .defaultSize(width: 700, height: 850)
     }
@@ -44,7 +84,7 @@ struct LibraryView: View {
                 Group {
                     if let file = desk.current, !file.isFolder {
                         Preview(entry: file, device: desk.shelf == .reader ? desk.reader : nil)
-                            .id(file.id)
+                            .id("\(desk.previewVersion):\(file.id)")
                     } else { StartView() }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 if desk.busy || !desk.notice.isEmpty {
@@ -60,6 +100,11 @@ struct LibraryView: View {
                         } else {
                             Text(desk.notice).lineLimit(1).truncationMode(.middle)
                             Spacer()
+                            if let folder = desk.backupFolder {
+                                Button("查看新备份") {
+                                    NSWorkspace.shared.activateFileViewerSelecting([folder])
+                                }.help(folder.path)
+                            }
                             Button { desk.notice = "" } label: { Image(systemName: "xmark") }
                                 .buttonStyle(.plain).help("关闭提示")
                         }
@@ -110,7 +155,7 @@ struct LibraryView: View {
             return true
         } isTargeted: { targeted = $0 }
         .onAppear {
-            if desk.directory == nil, let path = UserDefaults.standard.string(forKey: "library"),
+            if desk.shelf == .local, desk.directory == nil, let path = UserDefaults.standard.string(forKey: "library"),
                FileManager.default.fileExists(atPath: path) {
                 desk.showLocal(URL(fileURLWithPath: path, isDirectory: true))
             }
@@ -142,7 +187,7 @@ private struct ShelfView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField(desk.shelf == .reader ? "搜索此文件夹和子目录" : "搜索当前目录", text: $desk.query)
-                    .textFieldStyle(.plain).onChange(of: desk.query) { desk.selected = nil }
+                    .textFieldStyle(.plain)
                 if !desk.query.isEmpty {
                     Button { desk.query = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
                 }
@@ -160,7 +205,7 @@ private struct ShelfView: View {
                 }
                 Button { desk.refresh() } label: { Image(systemName: "arrow.clockwise") }
                     .disabled(desk.busy || (desk.shelf == .local ? desk.directory == nil : !desk.connected))
-                    .keyboardShortcut("r").help("刷新")
+                    .keyboardShortcut("r").help("刷新目录并重新读取所选 PDF（⌘R）")
             }.buttonStyle(.borderless).padding(.horizontal, 16).frame(height: 27)
             let files = desk.files
             if files.isEmpty {
@@ -196,6 +241,17 @@ private struct ShelfView: View {
                     guard let item = desk.current, item.isFolder else { return .ignored }
                     desk.enter(item)
                     return .handled
+                }
+            }
+            if desk.shelf == .local && desk.connected {
+                let pdfs = files.filter { !$0.isFolder }
+                if !pdfs.isEmpty {
+                    Button {
+                        desk.accept(pdfs.map { URL(fileURLWithPath: $0.path) }, send: true)
+                    } label: {
+                        Label("发送列表中的 \(pdfs.count) 份 PDF…", systemImage: "arrow.up.doc")
+                    }
+                    .disabled(desk.busy).help("仅检查当前列表中的 PDF，不包含子文件夹")
                 }
             }
             Divider()
@@ -236,12 +292,23 @@ private struct StartView: View {
         VStack(spacing: 22) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 108, height: 108)
             VStack(spacing: 9) {
-                Text(ready ? desk.folderName : "PaperDesk")
+                Text(ready ? desk.folderName : (remote ? "连接电子纸" : "PaperDesk"))
                     .font(.system(size: 27, weight: .semibold, design: .rounded)).lineLimit(2)
+                if ready {
+                    let items = desk.files
+                    let pdfs = items.filter { !$0.isFolder }
+                    let bytes = pdfs.compactMap(\.size).reduce(0, +)
+                    Text("\(pdfs.count) 份 PDF · \(items.count - pdfs.count) 个文件夹" +
+                         (bytes > 0 ? " · " + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) : ""))
+                        .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                }
                 Text(subtitle).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
             HStack(spacing: 12) {
-                if remote && desk.connected {
+                if remote && !desk.connected {
+                    Button("连接电子纸…") { desk.sheet = .connect }.buttonStyle(.borderedProminent)
+                    Button("返回本机") { desk.shelf = .local }
+                } else if remote {
                     Button("发送 PDF…") { desk.choosePDFs(send: true) }.buttonStyle(.borderedProminent)
                     Button("同步文件夹…") { desk.sheet = .sync }
                 } else {
@@ -257,6 +324,7 @@ private struct StartView: View {
     }
 
     private var subtitle: String {
+        if remote && !ready { return "解锁 Digital Paper，连接后可查看文档、取回批注或投屏。" }
         if !ready { return "在 Mac 上阅读 PDF，连接电子纸后同步手写批注与共享画面。" }
         if remote { return "在侧栏选择文档预览，或拖入 PDF 发送到此目录。" }
         return "在侧栏选择 PDF 预览，点击文件夹浏览其中的文档。"

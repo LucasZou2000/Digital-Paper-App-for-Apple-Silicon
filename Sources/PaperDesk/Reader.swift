@@ -55,6 +55,7 @@ actor Reader {
     private let http: Channel
     private let identity: PaperIdentity
     private var cookie: String?
+    private var login: Task<Void, Error>?
     private var pngOnly = false
 
     init(_ address: ReaderAddress, identity: PaperIdentity) {
@@ -63,6 +64,16 @@ actor Reader {
     }
 
     func authenticate() async throws {
+        // Refresh and screen capture can race after the device wakes up. Share one
+        // nonce exchange so that a second challenge cannot invalidate the first.
+        if let login { return try await login.value }
+        let task = Task { try await signIn() }
+        login = task
+        defer { login = nil }
+        try await task.value
+    }
+
+    private func signIn() async throws {
         struct Challenge: Decodable { let nonce: String }
         let challenge = try await http.call("GET", "/auth/nonce/\(identity.clientID)").decoded(Challenge.self)
         let body = ["client_id": identity.clientID, "nonce_signed": try identity.signature(for: challenge.nonce)]
@@ -75,7 +86,15 @@ actor Reader {
                       timeout: TimeInterval? = nil) async throws -> Reply {
         guard let cookie else { throw PaperError("请先连接电子纸。") }
         try Task.checkCancellation()
-        return try await http.call(method, path, cookie: cookie, body: body, type: type, timeout: timeout)
+        do {
+            return try await http.call(method, path, cookie: cookie, body: body, type: type, timeout: timeout)
+        } catch let error as HTTPFailure where method == "GET" && error.status == 401 {
+            // Retry only a read, exactly once. A POST/PUT may already have taken effect.
+            try Task.checkCancellation()
+            if self.cookie == cookie { try await authenticate() }
+            try Task.checkCancellation()
+            return try await http.call(method, path, cookie: self.cookie, timeout: timeout)
+        }
     }
 
     func entries() async throws -> [PaperEntry] {
