@@ -62,6 +62,21 @@ import PDFKit
         }
         print("Final navigation", pdf.visiblePages.compactMap { pdf.document?.index(for: $0) })
         #expect(pdf.visiblePages.contains(last))
+        let before = pdf.document
+        desk.refresh()
+        await desk.listing?.value
+        for _ in 0..<60 where pdf.document === before {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(surface(view) === pdf)
+        #expect(pdf.document !== before)
+        let refreshed = try #require(pdf.document?.page(at: doc.pageCount - 1))
+        for _ in 0..<60 where pdf.currentPage !== refreshed || !pdf.visiblePages.contains(refreshed) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(pdf.currentPage === refreshed)
+        #expect(pdf.visiblePages.contains(refreshed))
+        print("Page indices after refresh", pdf.visiblePages.compactMap { pdf.document?.index(for: $0) })
     }
     if let root = doc.outlineRoot, root.numberOfChildren > 0 {
         let rows = Bookmark.collect(root)

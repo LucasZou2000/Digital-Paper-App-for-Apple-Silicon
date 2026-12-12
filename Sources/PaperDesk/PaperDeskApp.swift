@@ -84,7 +84,7 @@ struct LibraryView: View {
                 Group {
                     if let file = desk.current, !file.isFolder {
                         Preview(entry: file, device: desk.shelf == .reader ? desk.reader : nil)
-                            .id("\(desk.previewVersion):\(file.id)")
+                            .id(file.id)
                     } else { StartView() }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 if desk.busy || !desk.notice.isEmpty {

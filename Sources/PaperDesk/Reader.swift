@@ -47,7 +47,11 @@ actor Registration {
 
     func cancel() async {
         pending = nil
-        _ = try? await http.call("PUT", "/register/cleanup", timeout: 4)
+        // A dismissed pairing sheet cancels its caller. Let the short cleanup
+        // request finish independently so the PIN prompt can disappear too.
+        await Task {
+            _ = try? await http.call("PUT", "/register/cleanup", timeout: 4)
+        }.value
     }
 }
 
@@ -132,9 +136,24 @@ actor Reader {
 
     func download(_ file: PaperEntry) async throws -> Data {
         guard !file.isFolder, PaperEntry.validID(file.id) else { throw PaperError("请选择 PDF 文件。") }
-        let data = try await send("GET", "/documents/\(file.id)/file", timeout: 90).data
+        let reply = try await send("GET", "/documents/\(file.id)/file", timeout: 90)
+        guard reply.http.statusCode == 200, reply.http.value(forHTTPHeaderField: "Content-Range") == nil else {
+            throw PaperError("电子纸只返回了部分文件，请重试。")
+        }
+        let data = reply.data
         try Wire.validatePDF(data)
         return data
+    }
+
+    func saveLatest(_ file: PaperEntry, to url: URL) async throws {
+        guard url.isFileURL, !FileManager.default.fileExists(atPath: url.path) else {
+            throw PaperError("为保留原稿，副本需要使用新的文件名。")
+        }
+        let latest = try await lookup(file.path)
+        guard latest.id == file.id else { throw PaperError("电子纸上的文档已更换，请先刷新。") }
+        let bytes = try await download(latest)
+        try Task.checkCancellation()
+        try bytes.write(to: url, options: .withoutOverwriting)
     }
 
     func open(_ file: PaperEntry, page: Int) async throws {

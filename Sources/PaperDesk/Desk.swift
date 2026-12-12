@@ -287,17 +287,22 @@ enum DeskSheet: String, Identifiable {
         }
     }
 
-    func save(_ file: PaperEntry, data: Data) {
+    func save(_ file: PaperEntry) {
+        guard let reader, !busy else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
-        panel.nameFieldStringValue = file.name
+        panel.nameFieldStringValue = file.displayName + "（电子纸）.pdf"
         panel.directoryURL = directory
+        panel.message = "从电子纸重新读取已保存的最新版本。请选择新的文件名，原稿会保留。"
         panel.prompt = "保存副本"
-        if panel.runModal() == .OK, let url = panel.url {
-            do {
-                try data.write(to: url, options: .withoutOverwriting)
-                notice = "已保存 \(url.lastPathComponent)"
-            } catch { self.error = "保存失败。请使用新文件名。\n" + error.localizedDescription }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        run("取回最新副本") {
+            try await reader.saveLatest(file, to: url)
+            self.notice = "已保存 \(url.lastPathComponent)"
+            if let dir = self.directory, dir.path == url.deletingLastPathComponent().path {
+                let files = try await PaperEntry.readDirectory(dir)
+                if self.directory == dir { self.localFiles = files }
+            }
         }
     }
 

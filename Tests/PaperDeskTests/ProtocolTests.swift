@@ -78,10 +78,17 @@ func loopbackProtocol() async throws {
     #expect(try await reader.screenshot() != frame)
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pdf")
     defer { try? FileManager.default.removeItem(at: tmp) }
-    try file.write(to: tmp)
+    try await reader.saveLatest(sample, to: tmp)
+    let fresh = try Data(contentsOf: tmp)
+    #expect(file != fresh)
+    #expect(file.count == fresh.count)
+    #expect(PDFDocument(data: fresh)?.page(at: 0)?.annotations.first?.contents == "Fresh ink test note")
+    #expect(try await reader.lookup(sample.path) == sample)
+    await #expect(throws: PaperError.self) { try await reader.saveLatest(sample, to: tmp) }
+    #expect(try Data(contentsOf: tmp) == fresh)
     let path = "Document/C++ 教材/\(tmp.lastPathComponent)"
     try await reader.uploadNew(tmp, to: path)
     let remote = try await reader.lookup(path)
-    #expect(try await reader.download(remote) == file)
+    #expect(try await reader.download(remote) == fresh)
     await #expect(throws: PaperError.self) { try await reader.uploadNew(tmp, to: path) }
 }

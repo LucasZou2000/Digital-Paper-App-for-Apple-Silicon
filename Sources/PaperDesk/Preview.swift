@@ -50,7 +50,7 @@ struct Preview: View {
     let entry: PaperEntry
     let device: Reader?
     @StateObject private var pages = PageController()
-    @ViewState private var original: Data?
+    @ViewState private var loading = false
     @ViewState private var failure: String?
     @ViewState private var ready = false
     @ViewState private var reload = 0
@@ -70,6 +70,7 @@ struct Preview: View {
                 Image(systemName: "doc.richtext").foregroundStyle(.secondary)
                 Text(entry.name).lineLimit(1).truncationMode(.middle).font(.headline).help(entry.path)
                 Spacer()
+                if ready && loading { ProgressView().controlSize(.small) }
                 if let device {
                     Button {
                         let number = pages.index
@@ -78,9 +79,9 @@ struct Preview: View {
                             desk.notice = "已在电子纸上打开第 \(number) 页"
                         }
                     } label: { Label("在电子纸打开", systemImage: "ipad") }.disabled(!ready || desk.busy)
-                    Button {
-                        if let original { desk.save(entry, data: original) }
-                    } label: { Label("保存副本", systemImage: "square.and.arrow.down") }.disabled(!ready)
+                    Button { desk.save(entry) } label: {
+                        Label("保存副本", systemImage: "square.and.arrow.down")
+                    }.disabled(desk.busy || loading).help("从电子纸取回最新保存的 PDF，保留笔迹")
                 } else {
                     Button {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
@@ -94,13 +95,22 @@ struct Preview: View {
             }
             .padding(.horizontal, 18).frame(height: 48)
             Divider()
+            if ready, let failure {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                    Text("刷新失败，仍显示上次读取的版本。").help(failure)
+                    Spacer()
+                    Button("重试") { reload += 1 }
+                }.padding(.horizontal, 18).frame(height: 38)
+                Divider()
+            }
             if finding && ready {
                 FindBar(pdf: pages.view, presented: $finding)
                 Divider()
             }
             ZStack {
                 PDFSurface(pdf: pages.view).opacity(ready ? 1 : 0)
-                if let failure {
+                if !ready, let failure {
                     VStack(spacing: 12) {
                         Image(systemName: "doc.badge.ellipsis").font(.largeTitle)
                         Text(failure).multilineTextAlignment(.center)
@@ -115,7 +125,7 @@ struct Preview: View {
             pages.update()
             if ready { UserDefaults.standard.set(pages.index, forKey: positionKey) }
         }
-        .task(id: reload) { await load() }
+        .task(id: "\(desk.previewVersion)-\(reload)") { await load() }
     }
 
     private var controls: some View {
@@ -166,13 +176,14 @@ struct Preview: View {
     }
 
     private func load() async {
+        loading = true
+        defer { if !Task.isCancelled { loading = false } }
         do {
             failure = nil
             let doc: PDFDocument?
             if let device {
                 let data = try await device.download(entry)
                 try Task.checkCancellation()
-                original = data
                 doc = PDFDocument(data: data)
             } else {
                 doc = PDFDocument(url: URL(fileURLWithPath: entry.path))
@@ -180,10 +191,17 @@ struct Preview: View {
             guard let doc, !doc.isLocked, doc.pageCount > 0 else {
                 throw PaperError("PDF 受密码保护或无法预览。")
             }
-            let saved = UserDefaults.standard.integer(forKey: positionKey)
+            try Task.checkCancellation()
+            let saved = ready ? pages.index : UserDefaults.standard.integer(forKey: positionKey)
+            let zoom = ready && !pages.view.autoScales ? pages.view.scaleFactor : nil
+            finding = false
+            bookmarks = false
+            marks = false
+            ready = false
             pages.view.document = doc
-            pages.view.autoScales = true
-            if saved > 1, saved <= doc.pageCount, let last = doc.page(at: saved - 1) {
+            if let zoom { pages.view.scaleFactor = zoom }
+            else { pages.view.autoScales = true }
+            if saved > 1, let last = doc.page(at: min(saved, doc.pageCount) - 1) {
                 pages.view.go(to: last)
             }
             pages.update()
