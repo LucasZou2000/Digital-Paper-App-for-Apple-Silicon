@@ -19,9 +19,9 @@ from email.parser import BytesParser
 from email.policy import default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from urllib.parse import unquote_plus, urlsplit
 
-print("Loading the synthetic reader dependencies", flush=True)
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, padding
@@ -410,12 +410,20 @@ class Fixture(BaseHTTPRequestHandler):
         raise Problem(404)
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer normally performs reverse DNS on bind. The fixture only
+        # needs a numeric loopback address, even on runners without DNS.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
 if __name__ == "__main__":
     print("Generating ephemeral test certificates", flush=True)
     context, ca_pem = make_tls()
     with (
-        ThreadingHTTPServer((HOST, 8080), Fixture) as http,
-        ThreadingHTTPServer((HOST, 8443), Fixture) as https,
+        LoopbackServer((HOST, 8080), Fixture) as http,
+        LoopbackServer((HOST, 8443), Fixture) as https,
     ):
         https.socket = context.wrap_socket(https.socket, server_side=True)
         threading.Thread(target=http.serve_forever, daemon=True).start()
