@@ -19,9 +19,9 @@ swift Scripts/Icon.swift .build/PaperDesk.iconset
 iconutil -c icns .build/PaperDesk.iconset -o "$out/Resources/PaperDesk.icns"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
-lipo -verify_arch arm64 "$out/MacOS/PaperDesk"
+lipo "$out/MacOS/PaperDesk" -verify_arch arm64
 mkdir -p dist
-ditto -c -k --keepParent "$app" dist/PaperDesk-arm64.zip
+ditto -c -k --norsrc --noextattr --keepParent "$app" dist/PaperDesk-arm64.zip
 ditto "$app" dist/PaperDesk.app
 codesign --verify dist/PaperDesk.app
 echo "Built $PWD/dist/PaperDesk.app"
