@@ -53,6 +53,7 @@ struct Preview: View {
     @ViewState private var failure: String?
     @ViewState private var ready = false
     @ViewState private var reload = 0
+    @ViewState private var bookmarks = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -105,21 +106,21 @@ struct Preview: View {
     private var controls: some View {
         HStack(spacing: 10) {
             if let outline = pages.view.document?.outlineRoot, outline.numberOfChildren > 0 {
-                Menu {
-                    ForEach(0..<outline.numberOfChildren, id: \.self) { i in
-                        if let node = outline.child(at: i) {
-                            Button(node.label ?? "书签 \(i+1)") { pages.follow(node) }
+                Button { bookmarks = true } label: { Image(systemName: "list.bullet") }
+                    .keyboardShortcut("b").help("搜索 PDF 目录")
+                    .popover(isPresented: $bookmarks, arrowEdge: .top) {
+                        Bookmarks(root: outline) { node in
+                            bookmarks = false
+                            pages.follow(node)
                         }
                     }
-                } label: { Image(systemName: "list.bullet") }
-                .menuStyle(.borderlessButton).fixedSize().help("PDF 书签")
             }
             Button { pages.view.goToPreviousPage(nil) } label: {
                 Image(systemName: "chevron.left")
             }.disabled(pages.index <= 1).help("上一页")
             TextField("页码", text: $pages.jump).frame(width: 50)
                 .multilineTextAlignment(.center).onSubmit { pages.go() }
-            Text("/ \(pages.count)").monospacedDigit().foregroundStyle(.secondary)
+            Text("/ \(String(pages.count))").monospacedDigit().foregroundStyle(.secondary)
             Button { pages.view.goToNextPage(nil) } label: {
                 Image(systemName: "chevron.right")
             }.disabled(pages.index >= pages.count).help("下一页")

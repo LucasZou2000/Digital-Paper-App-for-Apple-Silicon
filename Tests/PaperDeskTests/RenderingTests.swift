@@ -40,6 +40,25 @@ import PDFKit
         let bytes = try #require(bitmap.representation(using: .png, properties: [:]))
         try bytes.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name + ".png"))
     }
+    // PDFView presents tiled layers which may not appear in off-screen bitmaps.
+    // Verify its live document and layout separately from PDFKit page rasterization.
+    func surface(_ node: NSView) -> PDFView? {
+        if let pdf = node as? PDFView { return pdf }
+        for child in node.subviews {
+            if let found = surface(child) { return found }
+        }
+        return nil
+    }
+    let pdf = try #require(surface(view))
+    #expect(pdf.document?.pageCount == doc.pageCount)
+    #expect(pdf.currentPage != nil)
+    #expect(pdf.visiblePages.count > 0)
+    #expect(pdf.bounds.width > 0 && pdf.scaleFactor > 0)
+    if let root = doc.outlineRoot, root.numberOfChildren > 0 {
+        let rows = Bookmark.collect(root)
+        #expect(rows.count >= root.numberOfChildren)
+        print("Indexed \(rows.count) bookmarks")
+    }
     for i in Set([0, doc.pageCount / 2, doc.pageCount - 1]) {
         let page = try #require(doc.page(at: i))
         let preview = page.thumbnail(of: NSSize(width: 595, height: 842), for: .cropBox)
