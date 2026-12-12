@@ -7,13 +7,15 @@ struct PaperEntry: Identifiable, Hashable, Sendable, Decodable {
     let size: Int64?
     let modified: String?
 
-    var name: String { (path as NSString).lastPathComponent }
-    var parent: String { (path as NSString).deletingLastPathComponent }
+    let name: String
+    let parent: String
     var displayName: String { isFolder ? name : (name as NSString).deletingPathExtension }
 
     init(id: String, path: String, isFolder: Bool, size: Int64? = nil, modified: String? = nil) {
         self.id = id
         self.path = path
+        self.name = (path as NSString).lastPathComponent
+        self.parent = (path as NSString).deletingLastPathComponent
         self.isFolder = isFolder
         self.size = size
         self.modified = modified
@@ -53,10 +55,22 @@ struct PaperEntry: Identifiable, Hashable, Sendable, Decodable {
         }
     }
 
+    static func byName(_ lhs: Self, _ rhs: Self) -> Bool {
+        if lhs.isFolder != rhs.isFolder { return lhs.isFolder }
+        let order = lhs.name.localizedStandardCompare(rhs.name)
+        return order == .orderedSame ? lhs.path < rhs.path : order == .orderedAscending
+    }
+
+    // Directory enumeration may block on a cloud or network file provider.
+    static func readDirectory(_ directory: URL) async throws -> [PaperEntry] {
+        try localContents(directory)
+    }
+
     static func localContents(_ directory: URL) throws -> [PaperEntry] {
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .isPackageKey]
         return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys),
                                                            options: [.skipsHiddenFiles]).compactMap { url in
+            try Task.checkCancellation()
             guard let values = try? url.resourceValues(forKeys: keys), values.isSymbolicLink != true,
                   values.isPackage != true, values.isDirectory == true ||
                   (values.isRegularFile == true && url.pathExtension.lowercased() == "pdf") else { return nil }

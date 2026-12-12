@@ -23,7 +23,7 @@ import Foundation
     #expect(desk.remote == "Document")
 }
 
-@MainActor @Test func localRefreshKeepsTheSelectedPDFUntilRemoval() throws {
+@MainActor @Test func localRefreshKeepsTheSelectedPDFUntilRemoval() async throws {
     let fm = FileManager.default
     let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -31,13 +31,53 @@ import Foundation
     let file = root.appendingPathComponent("book.pdf")
     try Data().write(to: file)
     let desk = Desk()
-    #expect(desk.showLocal(root, root: false))
+    desk.showLocal(root.appendingPathComponent("no-such-folder"), root: false)
+    desk.showLocal(root, root: false)
+    await desk.listing?.value
+    #expect(desk.error == nil)
     desk.selected = try #require(desk.files.first).id
     desk.refresh()
+    await desk.listing?.value
     #expect(desk.current?.name == file.lastPathComponent)
     try fm.removeItem(at: file)
     desk.refresh()
+    await desk.listing?.value
     #expect(desk.current == nil)
+    #expect(desk.selected == nil)
+}
+
+@MainActor @Test func navigationKeepsOnlyVisibleSelectionsAndRestoresEachShelf() {
+    let desk = Desk()
+    let first = PaperEntry(id: "1", path: "Document/第 2 课.pdf", isFolder: false)
+    let last = PaperEntry(id: "2", path: "Document/第 10 课.pdf", isFolder: false)
+    let folder = PaperEntry(id: "3", path: "Document/A", isFolder: true)
+    let inside = PaperEntry(id: "4", path: "Document/A/第 2 课.pdf", isFolder: false)
+    let mac = PaperEntry(id: "5", path: "/books/Foo.pdf", isFolder: false)
+    desk.localFiles = [mac]
+    desk.query = "foo"
+    desk.selected = mac.id
+    desk.replaceIndex([last, inside, first, folder])
+    desk.shelf = .reader
+    #expect(desk.files == [folder, first, last])
+    desk.selected = first.id
+    desk.query = "2 课"
+    #expect(Set(desk.files) == [first, inside])
+    #expect(desk.current == first)
+    desk.shelf = .local
+    #expect(desk.current == mac)
+    #expect(desk.query == "foo")
+    desk.shelf = .reader
+    #expect(desk.current == first)
+    #expect(desk.query == "2 课")
+    desk.enter(folder)
+    #expect(desk.query.isEmpty && desk.selected == nil)
+    #expect(desk.files == [inside])
+    desk.selected = inside.id
+    desk.goUp()
+    #expect(desk.current == nil)
+    desk.selected = first.id
+    desk.query = "10"
+    #expect(desk.files == [last])
     #expect(desk.selected == nil)
 }
 
