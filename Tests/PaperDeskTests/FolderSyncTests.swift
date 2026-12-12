@@ -148,6 +148,14 @@ final class FolderSyncTests {
         #expect(try Data(contentsOf: late) == page)
     }
 
+    @Test func neverDownloadIntoAnExistingApplicationPackage() throws {
+        let bundle = local.appendingPathComponent("Example.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        #expect(throws: (any Error).self) {
+            try sync.plan(entries: [entry("Example.app/Contents/Book.pdf")])
+        }
+    }
+
     @Test func refuseStaleUploadsAndIncompleteReplies() async throws {
         let path = local.appendingPathComponent("Changed.pdf")
         try page.write(to: path)

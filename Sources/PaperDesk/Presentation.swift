@@ -46,7 +46,13 @@ import SwiftUI
                     try? await Task.sleep(for: .milliseconds(500 << (retry - 1)))
                 } else {
                     retry = 0
-                    failure = error.localizedDescription
+                    // A transport error can contain the reader's address or a local path.
+                    // Never display raw diagnostics on the shared meeting surface.
+                    if let http = error as? HTTPFailure, [401, 403].contains(http.status) {
+                        failure = "投屏连接已失效，请按 ⌘1 返回文库重新连接。"
+                    } else {
+                        failure = "无法获取电子纸画面，请检查连接后重试。"
+                    }
                     return
                 }
             }

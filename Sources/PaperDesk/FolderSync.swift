@@ -33,7 +33,7 @@ struct FolderSync: Sendable, Equatable {
     private static let backups = "PaperDesk Backups"
 
     // A changed local hash also needs attention, even with an unchanged reader stamp.
-    private struct Stamp: Codable {
+    private struct Stamp: Codable, Equatable {
         let id: String
         let modified: String?
         let size: Int64?
@@ -187,10 +187,13 @@ struct FolderSync: Sendable, Equatable {
                     try pdf.write(to: file, options: .withoutOverwriting)
                     report.downloaded += 1
                 }
-                stamps[key] = Stamp(id: entry.id, modified: entry.modified, size: entry.size,
-                                    localHash: action.localHash ?? digest, remoteHash: digest, backup: backup)
-                // Checkpoint every completed transfer so a cancelled batch can resume.
-                try JSONEncoder().encode(stamps).write(to: child(manifest), options: .atomic)
+                let stamp = Stamp(id: entry.id, modified: entry.modified, size: entry.size,
+                                  localHash: action.localHash ?? digest, remoteHash: digest, backup: backup)
+                // A repeat pull with identical ink should not rewrite a cloud manifest.
+                if stamps[key] != stamp {
+                    stamps[key] = stamp
+                    try JSONEncoder().encode(stamps).write(to: child(manifest), options: .atomic)
+                }
             } else {
                 let file = try child(path)
                 guard let checksum = action.localHash else { throw SyncError("同步计划无效，请重新预览。") }
@@ -249,6 +252,9 @@ struct FolderSync: Sendable, Equatable {
             if let type = try itemType(url) {
                 guard type == (isParent ? .typeDirectory : .typeRegular) else {
                     throw SyncError("路径存在符号链接或类型冲突：\(path)")
+                }
+                if isParent, try url.resourceValues(forKeys: [.isPackageKey]).isPackage == true {
+                    throw SyncError("不能将文档写入应用或文件包：\(path)")
                 }
             } else if isParent && createParents {
                 try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
