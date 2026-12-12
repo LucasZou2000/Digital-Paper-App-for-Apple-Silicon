@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>PaperDesk</string>
+    <key>CFBundleIdentifier</key><string>io.github.LucasZou2000.PaperDesk</string>
+    <key>CFBundleName</key><string>PaperDesk</string>
+    <key>CFBundleIconFile</key><string>PaperDesk.icns</string>
+    <key>CFBundleDisplayName</key><string>PaperDesk</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSHumanReadableCopyright</key><string>© 2026 LucasZou2000 and PaperDesk contributors · MIT</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>在本地网络中发现并连接你的电子纸，用于传输 PDF、备份批注和投屏。</string>
+    <key>NSBonjourServices</key><array><string>_digitalpaper._tcp</string></array>
+    <key>NSAppTransportSecurity</key>
+    <dict><key>NSAllowsLocalNetworking</key><true/></dict>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>PDF</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key><array><string>com.adobe.pdf</string></array>
+        </dict>
+    </array>
+</dict>
+</plist>

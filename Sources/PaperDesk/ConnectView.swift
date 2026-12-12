@@ -54,6 +54,7 @@ struct ConnectView: View {
     @ViewState private var pin = ""
     @ViewState private var pairing: Registration?
     @ViewState private var serial = ""
+    @ViewState private var remember = true
     @ViewState private var working = false
     @ViewState private var message: String?
     @ViewState private var job: Task<Void, Never>?
@@ -63,10 +64,12 @@ struct ConnectView: View {
         VStack(alignment: .leading, spacing: 18) {
             Label("连接 Digital Paper", systemImage: "ipad.and.iphone").font(.title2.bold())
             if pairing != nil {
-                Text("请在电子纸上查看配对码，并在下方输入。配对密钥只保存在这台 Mac 的钥匙串中。")
+                Text("请在电子纸上查看配对码，并在下方输入。配对码不会保存。")
                     .fixedSize(horizontal: false, vertical: true)
                 SecureField("电子纸显示的配对码", text: $pin).focused($pinFocused)
                     .textFieldStyle(.roundedBorder).controlSize(.large).disabled(working)
+                Toggle("将配对密钥存入本机钥匙串，下次直接连接", isOn: $remember)
+                    .disabled(working)
             } else {
                 Text("解锁电子纸，接入同一 Wi-Fi 或使用可传数据的 USB 线。可选择发现的设备，或输入电子纸的 IP 地址。")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -123,7 +126,7 @@ struct ConnectView: View {
                     pin = ""
                     pairing = nil
                     identity = try await registration.complete(pin: code)
-                    try IdentityStore.save(identity, for: serial)
+                    if remember { try IdentityStore.save(identity, for: serial) }
                 } else {
                     let registration = Registration(address)
                     serial = try await registration.serialNumber()
@@ -142,7 +145,7 @@ struct ConnectView: View {
                 try await reader.authenticate()
                 let items = try await reader.entries()
                 try Task.checkCancellation()
-                lastHost = host
+                if remember { lastHost = host }
                 desk.attach(reader, serial: serial, entries: items)
             } catch {
                 if !Task.isCancelled { message = error.localizedDescription }
