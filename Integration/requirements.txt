@@ -1,0 +1,4 @@
+# Only the synthetic reader uses these. No Python code is bundled in PaperDesk.
+cryptography>=45,<52
+Pillow>=11.3,<14
+reportlab>=4.4,<5

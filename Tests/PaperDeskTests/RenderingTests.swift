@@ -1,0 +1,53 @@
+import SwiftUI
+import Testing
+import PDFKit
+@testable import PaperDesk
+
+// Optional local check. Only the file specified by the developer is processed.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PAPERDESK_TEST_PDF"] != nil))
+@MainActor func renderLibrary() async throws {
+    let env = ProcessInfo.processInfo.environment
+    let file = URL(fileURLWithPath: try #require(env["PAPERDESK_TEST_PDF"]))
+    let parent = file.deletingLastPathComponent()
+    let doc = try #require(PDFDocument(url: file))
+    try #require(doc.pageCount > 0)
+    let app = NSApplication.shared
+    let icon = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent("dist/PaperDesk.app/Contents/Resources/PaperDesk.icns")
+    if let image = NSImage(contentsOf: icon) { app.applicationIconImage = image }
+    let desk = Desk()
+    desk.localRoot = parent
+    desk.directory = parent
+    desk.localFiles = try PaperEntry.localContents(parent)
+    try #require(desk.files.contains { $0.path == file.path })
+    guard let folder = env["PAPERDESK_RENDER_DIR"] else { return }
+    let view = NSHostingView(rootView: LibraryView().environmentObject(desk)
+        .background(Color(nsColor: .windowBackgroundColor)))
+    let bounds = NSRect(x: 0, y: 0, width: 1130, height: 740)
+    let window = NSWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+    window.appearance = NSAppearance(named: .aqua)
+    window.contentView = view
+    view.frame = bounds
+    for name in ["library", "reading"] {
+        if name == "reading" { desk.selected = file.path }
+        view.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(350))
+        view.layoutSubtreeIfNeeded()
+        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1130, pixelsHigh: 740,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let bytes = try #require(bitmap.representation(using: .png, properties: [:]))
+        try bytes.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name + ".png"))
+    }
+    for i in Set([0, doc.pageCount / 2, doc.pageCount - 1]) {
+        let page = try #require(doc.page(at: i))
+        let preview = page.thumbnail(of: NSSize(width: 595, height: 842), for: .cropBox)
+        #expect(preview.isValid)
+        let image = try #require(preview.tiffRepresentation)
+        let bitmap = try #require(NSBitmapImageRep(data: image))
+        let bytes = try #require(bitmap.representation(using: .png, properties: [:]))
+        try bytes.write(to: URL(fileURLWithPath: folder).appendingPathComponent("page-\(i+1).png"))
+    }
+    print("PDFKit rendered \(doc.pageCount)-page document, \(desk.files.count) library entries")
+}
