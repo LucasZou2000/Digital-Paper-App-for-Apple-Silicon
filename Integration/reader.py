@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote_plus, urlsplit
 
+print("Loading the synthetic reader dependencies", flush=True)
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, padding
@@ -410,6 +411,7 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    print("Generating ephemeral test certificates", flush=True)
     context, ca_pem = make_tls()
     with (
         ThreadingHTTPServer((HOST, 8080), Fixture) as http,
