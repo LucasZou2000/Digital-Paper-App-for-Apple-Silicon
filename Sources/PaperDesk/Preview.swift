@@ -1,0 +1,158 @@
+import SwiftUI
+import PDFKit
+
+private struct PDFSurface: NSViewRepresentable {
+    let pdf: PDFView
+    func makeNSView(context: Context) -> PDFView { pdf }
+    func updateNSView(_ nsView: PDFView, context: Context) {}
+}
+
+private final class PageController: ObservableObject {
+    let view = PDFView()
+    @Published var index = 1
+    @Published var noteCount = 0
+    @Published var jump = ""
+    var count: Int { view.document?.pageCount ?? 0 }
+
+    init() {
+        view.displayMode = .singlePageContinuous
+        view.displaysPageBreaks = true
+        view.autoScales = true
+        view.backgroundColor = .windowBackgroundColor
+    }
+
+    func update() {
+        guard let doc = view.document, let page = view.currentPage else { return }
+        let current = doc.index(for: page)
+        guard current != NSNotFound else { return }
+        index = current + 1
+        jump = String(index)
+        noteCount = page.annotations.filter { $0.type != "Link" }.count
+    }
+
+    func go() {
+        if let number = Int(jump), (1...max(count, 1)).contains(number),
+           let page = view.document?.page(at: number - 1) {
+            view.go(to: page)
+        }
+        jump = String(index)
+    }
+
+    func follow(_ node: PDFOutline) {
+        if let dest = node.destination { view.go(to: dest) }
+        else if let action = node.action as? PDFActionGoTo { view.go(to: action.destination) }
+    }
+}
+
+struct Preview: View {
+    @EnvironmentObject private var desk: Desk
+    let entry: PaperEntry
+    let device: Reader?
+    @StateObject private var pages = PageController()
+    @ViewState private var original: Data?
+    @ViewState private var failure: String?
+    @ViewState private var ready = false
+    @ViewState private var reload = 0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Image(systemName: "doc.richtext").foregroundStyle(.secondary)
+                Text(entry.name).lineLimit(1).truncationMode(.middle).font(.headline).help(entry.path)
+                Spacer()
+                if let device {
+                    Button {
+                        desk.run("在电子纸上打开") {
+                            try await device.open(entry, page: pages.index)
+                            desk.notice = "已在电子纸上打开第 \(pages.index) 页"
+                        }
+                    } label: { Label("在电子纸打开", systemImage: "ipad") }.disabled(!ready || desk.busy)
+                    Button {
+                        if let original { desk.save(entry, data: original) }
+                    } label: { Label("保存副本", systemImage: "square.and.arrow.down") }.disabled(!ready)
+                } else {
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
+                    } label: { Image(systemName: "folder") }.help("在访达中显示")
+                    if desk.connected {
+                        Button {
+                            desk.accept([URL(fileURLWithPath: entry.path)], send: true)
+                        } label: { Label("发送到电子纸", systemImage: "arrow.up.doc") }.disabled(desk.busy)
+                    }
+                }
+            }
+            .padding(.horizontal, 18).frame(height: 48)
+            Divider()
+            ZStack {
+                PDFSurface(pdf: pages.view).opacity(ready ? 1 : 0)
+                if let failure {
+                    VStack(spacing: 12) {
+                        Image(systemName: "doc.badge.ellipsis").font(.largeTitle)
+                        Text(failure).multilineTextAlignment(.center)
+                        Button("重新载入") { reload += 1 }
+                    }.padding(25)
+                } else if !ready { ProgressView("正在读取 PDF…") }
+            }
+            Divider()
+            controls.disabled(!ready)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .PDFViewPageChanged, object: pages.view)) { _ in
+            pages.update()
+        }
+        .task(id: reload) { await load() }
+    }
+
+    private var controls: some View {
+        HStack(spacing: 10) {
+            if let outline = pages.view.document?.outlineRoot, outline.numberOfChildren > 0 {
+                Menu {
+                    ForEach(0..<outline.numberOfChildren, id: \.self) { i in
+                        if let node = outline.child(at: i) {
+                            Button(node.label ?? "书签 \(i+1)") { pages.follow(node) }
+                        }
+                    }
+                } label: { Image(systemName: "list.bullet") }
+                .menuStyle(.borderlessButton).fixedSize().help("PDF 书签")
+            }
+            Button { pages.view.goToPreviousPage(nil) } label: {
+                Image(systemName: "chevron.left")
+            }.disabled(pages.index <= 1).help("上一页")
+            TextField("页码", text: $pages.jump).frame(width: 50)
+                .multilineTextAlignment(.center).onSubmit { pages.go() }
+            Text("/ \(pages.count)").monospacedDigit().foregroundStyle(.secondary)
+            Button { pages.view.goToNextPage(nil) } label: {
+                Image(systemName: "chevron.right")
+            }.disabled(pages.index >= pages.count).help("下一页")
+            Spacer()
+            if pages.noteCount > 0 {
+                Label("\(pages.noteCount)", systemImage: "pencil.tip").foregroundStyle(.secondary).help("本页非链接批注")
+            }
+            Button { pages.view.zoomOut(nil) } label: { Image(systemName: "minus.magnifyingglass") }.help("缩小")
+            Button { pages.view.autoScales = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }.help("自动适应")
+            Button { pages.view.zoomIn(nil) } label: { Image(systemName: "plus.magnifyingglass") }.help("放大")
+        }
+        .buttonStyle(.borderless).padding(.horizontal, 18).frame(height: 42)
+    }
+
+    private func load() async {
+        do {
+            failure = nil
+            let doc: PDFDocument?
+            if let device {
+                let data = try await device.download(entry)
+                try Task.checkCancellation()
+                original = data
+                doc = PDFDocument(data: data)
+            } else {
+                doc = PDFDocument(url: URL(fileURLWithPath: entry.path))
+            }
+            guard let doc, !doc.isLocked, doc.pageCount > 0 else {
+                throw PaperError("PDF 受密码保护或无法预览。")
+            }
+            pages.view.document = doc
+            pages.view.autoScales = true
+            pages.update()
+            ready = true
+        } catch { if !Task.isCancelled { failure = error.localizedDescription } }
+    }
+}
