@@ -113,6 +113,8 @@ struct SyncView: View {
     @ViewState private var changes: [SyncAction] = []
     @ViewState private var failure: String?
     @ViewState private var scanning: Task<Void, Never>?
+    @ViewState private var excluded = Set<String>()
+    private var selected: [SyncAction] { filtered.filter { !excluded.contains($0.id) } }
     private var filtered: [SyncAction] { onlyBackup ? changes.filter { $0.kind != .upload } : changes }
 
     var body: some View {
@@ -149,6 +151,10 @@ struct SyncView: View {
                 } else {
                     List(filtered) { action in
                         HStack {
+                            Toggle("同步此文件", isOn: Binding(
+                                get: { !excluded.contains(action.id) },
+                                set: { if $0 { excluded.remove(action.id) } else { excluded.insert(action.id) } }
+                            )).labelsHidden().toggleStyle(.checkbox).accessibilityLabel(action.relativePath)
                             Label(action.kind.caption, systemImage: action.kind.icon)
                                 .foregroundStyle(action.kind == .conflict ? Color.orange : Color.accentColor)
                                 .frame(width: 98, alignment: .leading)
@@ -160,18 +166,25 @@ struct SyncView: View {
             HStack {
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
+                if plan != nil && !filtered.isEmpty {
+                    Button(selected.isEmpty ? "全选" : "取消全选") {
+                        let paths = Set(filtered.map(\.id))
+                        if selected.isEmpty { excluded.subtract(paths) } else { excluded.formUnion(paths) }
+                    }.buttonStyle(.link)
+                }
                 Button("预览差异") { compare() }.disabled(scanning != nil || local == nil)
-                Button("执行 \(plan != nil ? filtered.count : 0) 项") {
+                Button("执行 \(plan != nil ? selected.count : 0) 项") {
                     if let plan {
                         remember(plan)
-                        desk.sync(plan, actions: filtered)
+                        desk.sync(plan, actions: selected)
                     }
-                }.buttonStyle(.borderedProminent).disabled(scanning != nil || plan == nil || filtered.isEmpty)
+                }.buttonStyle(.borderedProminent).disabled(scanning != nil || plan == nil || selected.isEmpty)
             }
         }
         .padding(24).frame(width: 550)
         .onAppear {
             let old = UserDefaults.standard.dictionary(forKey: desk.syncSettingsKey) as? [String: String]
+            onlyBackup = old?["direction"] == "pull"
             local = old?["local"].map { URL(fileURLWithPath: $0, isDirectory: true) } ?? desk.directory
             remote = old?["remote"].flatMap { desk.folders.contains($0) ? $0 : nil } ?? desk.remote
         }
@@ -179,7 +192,8 @@ struct SyncView: View {
     }
 
     private func remember(_ sync: FolderSync) {
-        UserDefaults.standard.set(["local": sync.local.path, "remote": sync.remote], forKey: desk.syncSettingsKey)
+        let settings = ["local": sync.local.path, "remote": sync.remote, "direction": onlyBackup ? "pull" : "both"]
+        UserDefaults.standard.set(settings, forKey: desk.syncSettingsKey)
     }
 
     private func compare() {
@@ -188,6 +202,7 @@ struct SyncView: View {
         plan = nil
         failure = nil
         changes = []
+        excluded = []
         scanning = Task {
             defer { scanning = nil }
             do {
