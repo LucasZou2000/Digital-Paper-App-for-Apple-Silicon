@@ -58,7 +58,7 @@ import PDFKit
                 return view.document?.index(for: page) == index && view.visiblePages.contains(page)
             }
         }
-        guard desk.current?.path == file.path else { fail("selected book") }
+        guard desk.preview?.file.path == file.path else { fail("selected book") }
         print("PASS: reopened \(doc.pageCount)-page book on page \(index+1) three times")
     }
 
@@ -70,9 +70,10 @@ import PDFKit
             if let path = ProcessInfo.processInfo.environment["PAPERDESK_TEST_PDF"] {
                 await checkReading(desk, path: path)
             }
-            desk.shelf = .reader
-            desk.remote = "Document/Books"
-            desk.query = "A4"
+            desk.closePreview()
+            await waitFor("release the preview") { surface(visible("library").first?.contentView) == nil }
+            desk.device.move(to: "Document/Books")
+            desk.device.query = "A4"
             for _ in 0..<3 {
                 visible("library")[0].close()
                 await waitFor("close") { visible("library").isEmpty }
@@ -90,7 +91,7 @@ import PDFKit
             await reopen()
             await reopen()
             guard visible("presentation").count == 1, visible("library").count == 1,
-                  desk.shelf == .reader, desk.remote == "Document/Books", desk.query == "A4" else {
+                  desk.preview == nil, desk.remote == "Document/Books", desk.device.query == "A4" else {
                 fail("lost session or duplicated a window")
             }
             print("PASS: close/reopen ×3, minimize, presentation, repeated reopen and library state")

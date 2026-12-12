@@ -1,52 +1,20 @@
 import SwiftUI
 import CryptoKit
 import UniformTypeIdentifiers
-import PDFKit
 
-enum Shelf: String, CaseIterable, Identifiable {
-    case local = "本机", reader = "电子纸"
-    var id: Self { self }
-}
 enum DeskSheet: String, Identifiable {
     case connect, sync, newFolder, transfer
     var id: Self { self }
 }
 
 @MainActor final class Desk: ObservableObject {
-    @Published var shelf: Shelf = .local {
-        didSet {
-            guard oldValue != shelf else { return }
-            listing?.cancel()
-            listing = nil
-            focus[oldValue] = (query, selected)
-            invalidateList()
-            selected = nil
-            query = focus[shelf]?.query ?? ""
-            selected = focus[shelf]?.selection
-            refreshSelection(reloadPreview: false)
-        }
-    }
+    @Published var local = LibraryPane(.local)
+    @Published var device = LibraryPane(.reader)
     @Published var localRoot: URL?
-    @Published var directory: URL?
-    @Published var localFiles: [PaperEntry] = [] { didSet { if shelf == .local { invalidateList() } } }
-    @Published var reader: Reader?
-    @Published var deviceID = ""
-    @Published var remote = "Document" {
-        didSet {
-            guard oldValue != remote else { return }
-            focus[.reader] = nil
-            if shelf == .reader { visible = nil; clearSelection() }
-        }
-    }
-    @Published private(set) var index: [PaperEntry] = [] { didSet { if shelf == .reader { invalidateList() } } }
-    @Published var selected: String?
-    @Published var query = "" {
-        didSet {
-            guard oldValue != query else { return }
-            visible = nil
-            refreshSelection(reloadPreview: false)
-        }
-    }
+    @Published private(set) var directory: URL?
+    @Published private(set) var reader: Reader?
+    @Published private(set) var deviceID = ""
+    @Published private(set) var preview: PreviewTarget?
     @Published private(set) var previewVersion = 0
     @Published var sheet: DeskSheet?
     @Published var error: String?
@@ -59,47 +27,59 @@ enum DeskSheet: String, Identifiable {
     @Published var sharing = false
 
     @Published private(set) var listing: Task<Void, Never>?
-    private var focus: [Shelf: (query: String, selection: String?)] = [:]
-    private var ordered: [PaperEntry]?
-    private var visible: [PaperEntry]?
     private var job: Task<Void, Never>?
     var busy: Bool { job != nil }
     var connected: Bool { reader != nil }
     var syncSettingsKey: String {
         "sync." + Data(SHA256.hash(data: Data(deviceID.utf8))).base64EncodedString()
     }
-    var destination: String { remote == "Document" ? "电子纸" : (remote as NSString).lastPathComponent }
-    var folderName: String { shelf == .local ? (directory?.lastPathComponent ?? "本机") : destination }
+    var remote: String { device.folder }
+    var index: [PaperEntry] { device.entries }
     var folders: [String] { ["Document"] + index.filter(\.isFolder).map(\.path).sorted() }
-    var canGoUp: Bool { shelf == .reader ? remote != "Document" : directory?.path != localRoot?.path }
 
-    private func invalidateList() {
-        ordered = nil
-        visible = nil
+    func canGoUp(_ shelf: Shelf) -> Bool {
+        shelf == .reader ? remote != "Document" : directory != nil && directory?.path != localRoot?.path
     }
 
-    // Progress updates and page turns must not re-sort the entire library.
-    var files: [PaperEntry] {
-        if let visible { return visible }
-        let items = ordered ?? (shelf == .local ? localFiles : index).sorted(by: PaperEntry.byName)
-        ordered = items
-        let prefix = remote + "/"
-        let result = items.filter {
-            if query.isEmpty { return shelf == .local || $0.parent == remote }
-            return (shelf == .local || $0.path.hasPrefix(prefix)) && $0.name.localizedStandardContains(query)
+    func open(_ file: PaperEntry, on shelf: Shelf) {
+        let pane = shelf == .local ? local : device
+        guard let item = pane.files.first(where: { $0.id == file.id }) else { return }
+        if item.isFolder {
+            if shelf == .local {
+                showLocal(URL(fileURLWithPath: item.path, isDirectory: true), root: false)
+            } else {
+                device.move(to: item.path)
+            }
+            return
         }
-        visible = result
-        return result
+        guard PreviewPolicy.allows(item.size) else {
+            error = PreviewPolicy.tooLarge.message
+            return
+        }
+        if shelf == .local { local.selected = item.id }
+        else {
+            guard connected else { return }
+            device.selected = item.id
+        }
+        preview = PreviewTarget(shelf: shelf, file: item)
     }
 
-    var current: PaperEntry? {
-        guard let selected else { return nil }
-        return files.first { $0.id == selected }
-    }
+    func closePreview() { preview = nil }
 
-    private func clearSelection() {
-        selected = nil
-        query = ""
+    private func reconcilePreview(_ shelf: Shelf, reload: Bool = true) {
+        guard let target = preview, target.shelf == shelf else { return }
+        let pane = shelf == .local ? local : device
+        guard let file = pane.entries.first(where: { $0.id == target.file.id && !$0.isFolder }) else {
+            closePreview()
+            return
+        }
+        guard PreviewPolicy.allows(file.size) else {
+            closePreview()
+            error = PreviewPolicy.tooLarge.message
+            return
+        }
+        preview = PreviewTarget(shelf: shelf, file: file)
+        if reload { previewVersion += 1 }
     }
 
     func showLocal(_ url: URL, root: Bool = true, select path: String? = nil, refreshing: Bool = false) {
@@ -115,20 +95,21 @@ enum DeskSheet: String, Identifiable {
                 }
                 if refreshing {
                     guard directory == folder else { return }
-                    localFiles = entries
-                    if shelf == .local { refreshSelection() }
+                    local.replace(entries)
+                    reconcilePreview(.local)
                     return
                 }
                 if root {
                     localRoot = folder
                     UserDefaults.standard.set(folder.path, forKey: "library")
                 }
-                listing = nil
-                shelf = .local
-                clearSelection()
                 directory = folder
-                localFiles = entries
-                selected = path
+                local.replace(entries, in: folder.path)
+                if root || preview?.shelf == .local { closePreview() }
+                if let path, let item = local.files.first(where: { $0.id == path }) {
+                    local.selected = item.id
+                    open(item, on: .local)
+                }
             } catch {
                 if !Task.isCancelled { self.error = error.localizedDescription }
             }
@@ -165,52 +146,39 @@ enum DeskSheet: String, Identifiable {
         }
     }
 
-    func enter(_ file: PaperEntry) {
-        guard file.isFolder else { return }
-        if shelf == .local {
-            showLocal(URL(fileURLWithPath: file.path, isDirectory: true), root: false)
-        } else {
-            remote = file.path
-        }
-    }
-
-    func goUp() {
-        guard canGoUp else { return }
+    func goUp(_ shelf: Shelf) {
+        guard canGoUp(shelf) else { return }
         if shelf == .local, let directory {
-            let parent = directory.deletingLastPathComponent()
-            showLocal(parent, root: false)
+            showLocal(directory.deletingLastPathComponent(), root: false)
         } else {
-            remote = (remote as NSString).deletingLastPathComponent
+            device.move(to: (remote as NSString).deletingLastPathComponent)
         }
     }
 
     func attach(_ session: Reader, serial: String, entries: [PaperEntry]) {
+        reader?.previews.clear()
+        if preview?.shelf == .reader { closePreview() }
         reader = session
         deviceID = serial
-        index = entries
-        remote = "Document"
-        shelf = .reader
-        clearSelection()
+        device.replace(entries, in: "Document")
         notice = "已连接 · \(entries.filter { !$0.isFolder }.count) 份文档"
         sheet = nil
     }
 
     func disconnect() {
         sharing = false
+        if preview?.shelf == .reader { closePreview() }
+        reader?.previews.clear()
         reader = nil
-        index = []
+        device = LibraryPane(.reader)
         deviceID = ""
-        remote = "Document"
         notice = "已断开连接"
-        shelf = .local
-        focus[.reader] = nil
     }
 
-    func refresh() {
-        if shelf == .local {
-            guard let dir = directory else { return }
+    func refresh(_ shelf: Shelf) {
+        if shelf == .local, let dir = directory {
             showLocal(dir, refreshing: true)
-        } else if let reader {
+        } else if shelf == .reader, let reader {
             run("刷新目录") {
                 try await self.reloadRemote(reader)
                 self.notice = "已刷新电子纸目录"
@@ -221,23 +189,15 @@ enum DeskSheet: String, Identifiable {
     func reloadRemote(_ reader: Reader, reloadPreview: Bool = true) async throws {
         let entries = try await reader.entries()
         try Task.checkCancellation()
+        guard reader === self.reader else { throw CancellationError() }
         replaceIndex(entries, reloadPreview: reloadPreview)
     }
 
     func replaceIndex(_ entries: [PaperEntry], reloadPreview: Bool = true) {
-        if index != entries { index = entries }
-        if remote != "Document", !index.contains(where: { $0.isFolder && $0.path == remote }) { remote = "Document" }
-        if shelf == .reader { refreshSelection(reloadPreview: reloadPreview) }
-    }
-
-    private func refreshSelection(reloadPreview: Bool = true) {
-        guard let selected else { return }
-        if files.contains(where: { $0.id == selected }) {
-            // Re-read even if the firmware kept the same timestamp after writing ink.
-            if reloadPreview { previewVersion += 1 }
-        } else {
-            self.selected = nil
-        }
+        let missing = remote != "Document" && !entries.contains { $0.isFolder && $0.path == remote }
+        device.replace(entries, in: missing ? "Document" : nil)
+        if reloadPreview { reader?.previews.clear() }
+        reconcilePreview(.reader, reload: reloadPreview)
     }
 
     func run(_ label: String, action: @escaping @MainActor () async throws -> Void) {
@@ -271,7 +231,7 @@ enum DeskSheet: String, Identifiable {
         run("新建文件夹") {
             try await reader.ensureFolder(path)
             try await self.reloadRemote(reader, reloadPreview: false)
-            if self.shelf == .reader && self.remote == parent { self.remote = path }
+            if self.remote == parent { self.device.move(to: path) }
             self.notice = "文件夹已就绪 · \(name)"
         }
     }
@@ -311,7 +271,7 @@ enum DeskSheet: String, Identifiable {
             self.notice = "已保存 \(url.lastPathComponent)"
             if let dir = self.directory, dir.path == url.deletingLastPathComponent().path {
                 let files = try await PaperEntry.readDirectory(dir)
-                if self.directory == dir { self.localFiles = files }
+                if self.directory == dir { self.local.replace(files) }
             }
         }
     }
@@ -332,7 +292,7 @@ enum DeskSheet: String, Identifiable {
             try await self.reloadRemote(reader)
             if let dir = self.directory {
                 let entries = try await PaperEntry.readDirectory(dir)
-                if self.directory == dir { self.localFiles = entries }
+                if self.directory == dir { self.local.replace(entries) }
             }
         }
     }

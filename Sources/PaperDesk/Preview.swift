@@ -67,7 +67,11 @@ struct Preview: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Image(systemName: "doc.richtext").foregroundStyle(.secondary)
+                Button { desk.closePreview() } label: {
+                    Label("收起", systemImage: "sidebar.right")
+                }
+                .keyboardShortcut(finding || bookmarks || marks ? nil : .cancelAction)
+                .help("收起预览，返回双栏（Esc）")
                 Text(entry.name).lineLimit(1).truncationMode(.middle).font(.headline).help(entry.path)
                 Spacer()
                 if ready && loading { ProgressView().controlSize(.small) }
@@ -126,6 +130,11 @@ struct Preview: View {
             if ready { UserDefaults.standard.set(pages.index, forKey: positionKey) }
         }
         .task(id: "\(desk.previewVersion)-\(reload)") { await load() }
+        .onDisappear {
+            pages.view.document?.cancelFindString()
+            pages.view.document = nil
+            ready = false
+        }
     }
 
     private var controls: some View {
@@ -182,11 +191,13 @@ struct Preview: View {
             failure = nil
             let doc: PDFDocument?
             if let device {
-                let data = try await device.download(entry)
+                let data = try await device.preview(entry)
                 try Task.checkCancellation()
                 doc = PDFDocument(data: data)
             } else {
-                doc = PDFDocument(url: URL(fileURLWithPath: entry.path))
+                let url = try await PreviewPolicy.localURL(for: entry)
+                try Task.checkCancellation()
+                doc = PDFDocument(url: url)
             }
             guard let doc, !doc.isLocked, doc.pageCount > 0 else {
                 throw PaperError("PDF 受密码保护或无法预览。")
