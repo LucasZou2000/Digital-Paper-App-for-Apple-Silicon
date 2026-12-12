@@ -28,7 +28,7 @@ private final class PageController: ObservableObject {
         guard current != NSNotFound else { return }
         index = current + 1
         jump = String(index)
-        noteCount = page.annotations.filter { $0.type != "Link" }.count
+        noteCount = MarkedPage.notes(on: page).count
     }
 
     func go() {
@@ -55,6 +55,8 @@ struct Preview: View {
     @ViewState private var ready = false
     @ViewState private var reload = 0
     @ViewState private var bookmarks = false
+    @ViewState private var finding = false
+    @ViewState private var marks = false
 
     private var positionKey: String {
         let scope = device == nil ? "mac" : desk.deviceID
@@ -70,9 +72,10 @@ struct Preview: View {
                 Spacer()
                 if let device {
                     Button {
+                        let number = pages.index
                         desk.run("在电子纸上打开") {
-                            try await device.open(entry, page: pages.index)
-                            desk.notice = "已在电子纸上打开第 \(pages.index) 页"
+                            try await device.open(entry, page: number)
+                            desk.notice = "已在电子纸上打开第 \(number) 页"
                         }
                     } label: { Label("在电子纸打开", systemImage: "ipad") }.disabled(!ready || desk.busy)
                     Button {
@@ -91,6 +94,10 @@ struct Preview: View {
             }
             .padding(.horizontal, 18).frame(height: 48)
             Divider()
+            if finding && ready {
+                FindBar(pdf: pages.view, presented: $finding)
+                Divider()
+            }
             ZStack {
                 PDFSurface(pdf: pages.view).opacity(ready ? 1 : 0)
                 if let failure {
@@ -133,9 +140,24 @@ struct Preview: View {
                 Image(systemName: "chevron.right")
             }.disabled(pages.index >= pages.count).help("下一页")
             Spacer()
-            if pages.noteCount > 0 {
-                Label("\(pages.noteCount)", systemImage: "pencil.tip").foregroundStyle(.secondary).help("本页非链接批注")
+            Button { finding.toggle() } label: { Image(systemName: "magnifyingglass") }
+                .help("查找正文（⌘F）").keyboardShortcut("f")
+            Button { marks = true } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "pencil.tip")
+                    if pages.noteCount > 0 { Text("\(pages.noteCount)").monospacedDigit() }
+                }
             }
+            .help("查看全部批注页（⇧⌘B）").keyboardShortcut("b", modifiers: [.command, .shift])
+            .popover(isPresented: $marks, arrowEdge: .top) {
+                if let doc = pages.view.document {
+                    MarkedPages(document: doc) { page in
+                        marks = false
+                        pages.view.go(to: page)
+                    }
+                }
+            }
+            Divider().frame(height: 16)
             Button { pages.view.zoomOut(nil) } label: { Image(systemName: "minus.magnifyingglass") }.help("缩小")
             Button { pages.view.autoScales = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }.help("自动适应")
             Button { pages.view.zoomIn(nil) } label: { Image(systemName: "plus.magnifyingglass") }.help("放大")
