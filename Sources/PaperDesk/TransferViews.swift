@@ -76,9 +76,10 @@ struct TransferView: View {
         .onDisappear { desk.pending = [] }
         .task(id: target) {
             let folder = target, urls = desk.pending, entries = desk.index
-            let result = await Task.detached(priority: .userInitiated) {
+            let work = Task.detached(priority: .userInitiated) {
                 SendPlan(urls, to: folder, existing: entries)
-            }.value
+            }
+            let result = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
             if !Task.isCancelled { preview = result }
         }
     }
@@ -114,8 +115,7 @@ struct SyncView: View {
     @ViewState private var failure: String?
     @ViewState private var scanning: Task<Void, Never>?
     @ViewState private var excluded = Set<String>()
-    private var selected: [SyncAction] { filtered.filter { !excluded.contains($0.id) } }
-    private var filtered: [SyncAction] { onlyBackup ? changes.filter { $0.kind != .upload } : changes }
+    private var selected: [SyncAction] { changes.filter { !excluded.contains($0.id) } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
@@ -130,26 +130,28 @@ struct SyncView: View {
                     panel.canChooseDirectories = true
                     panel.canChooseFiles = false
                     panel.directoryURL = local
-                    if panel.runModal() == .OK { local = panel.url; plan = nil }
+                    if panel.runModal() == .OK { local = panel.url }
                 }
             }.disabled(scanning != nil)
-            FolderPicker(target: $remote).disabled(scanning != nil).onChange(of: remote) { plan = nil }
+            FolderPicker(target: $remote).disabled(scanning != nil)
             Picker("方向", selection: $onlyBackup) {
                 Text("双向补齐").tag(false)
                 Text("只从电子纸取回").tag(true)
-            }.pickerStyle(.segmented).labelsHidden()
-            Text("含子目录。只补齐缺失的 PDF，不同步删除。同名文件有差异时，将电子纸上的完整 PDF 另存至本机所选目录下的 PaperDesk Backups，保留原稿和笔迹。")
+            }.pickerStyle(.segmented).labelsHidden().disabled(scanning != nil)
+            Text(onlyBackup
+                 ? "逐份回读勾选的 PDF，即使修改时间未变也会核对笔迹。有差异的副本存入 PaperDesk Backups，不上传、不覆盖原稿。"
+                 : "含子目录。只补齐缺失的 PDF，不同步删除。同名文件有差异时，将电子纸副本另存至 PaperDesk Backups。")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             GroupBox {
                 if scanning != nil {
                     ProgressView("正在比较文件…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let failure {
                     Text(failure).foregroundStyle(.red).padding().frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if plan == nil || filtered.isEmpty {
+                } else if plan == nil || changes.isEmpty {
                     Text(plan == nil ? "预览后可检查每一项操作" : "当前方向没有需要处理的文件")
                         .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    List(filtered) { action in
+                    List(changes) { action in
                         HStack {
                             Toggle("同步此文件", isOn: Binding(
                                 get: { !excluded.contains(action.id) },
@@ -166,9 +168,9 @@ struct SyncView: View {
             HStack {
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
-                if plan != nil && !filtered.isEmpty {
+                if plan != nil && !changes.isEmpty {
                     Button(selected.isEmpty ? "全选" : "取消全选") {
-                        let paths = Set(filtered.map(\.id))
+                        let paths = Set(changes.map(\.id))
                         if selected.isEmpty { excluded.subtract(paths) } else { excluded.formUnion(paths) }
                     }.buttonStyle(.link)
                 }
@@ -188,6 +190,9 @@ struct SyncView: View {
             local = old?["local"].map { URL(fileURLWithPath: $0, isDirectory: true) } ?? desk.directory
             remote = old?["remote"].flatMap { desk.folders.contains($0) ? $0 : nil } ?? desk.remote
         }
+        .onChange(of: local) { reset() }
+        .onChange(of: remote) { reset() }
+        .onChange(of: onlyBackup) { reset() }
         .onDisappear { scanning?.cancel() }
     }
 
@@ -196,13 +201,17 @@ struct SyncView: View {
         UserDefaults.standard.set(settings, forKey: desk.syncSettingsKey)
     }
 
-    private func compare() {
-        guard let local, let reader = desk.reader else { return }
-        let scope = FolderSync(local: local, remote: remote, deviceID: desk.deviceID)
+    private func reset() {
         plan = nil
         failure = nil
         changes = []
         excluded = []
+    }
+
+    private func compare() {
+        guard let local, let reader = desk.reader else { return }
+        let scope = FolderSync(local: local, remote: remote, deviceID: desk.deviceID, onlyBackup: onlyBackup)
+        reset()
         scanning = Task {
             defer { scanning = nil }
             do {

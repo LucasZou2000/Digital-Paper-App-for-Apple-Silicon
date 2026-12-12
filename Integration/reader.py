@@ -205,11 +205,11 @@ def make_tls():
     return ctx, ca.public_bytes(ser.Encoding.PEM)
 
 
-def pdf():
+def pdf(note="Saved ink test note"):
     buf = io.BytesIO()
     c = Canvas(buf, pagesize=(595, 842), invariant=True)
     c.drawString(50, 780, "PaperDesk loopback document")
-    c.textAnnotation("Saved ink test note", Rect=(50, 700, 80, 730))
+    c.textAnnotation(note, Rect=(50, 700, 80, 730))
     c.showPage()
     c.save()
     return buf.getvalue()
@@ -384,6 +384,10 @@ class Fixture(BaseHTTPRequestHandler):
             return self.reply({"folder_id" if folder else "document_id": key}, 201)
         if cmd == "PUT" and path == "/viewer/controls/open2":
             check(body["document_id"] in files and body["page"] >= 1, 400)
+            # Simulate a pen edit made after the Mac preview was opened.
+            # Keep the length and modification stamp unchanged.
+            if body["document_id"] == "pdf":
+                files["pdf"] = pdf("Fresh ink test note")
             return self.reply()
         if path.startswith("/documents/") and path.endswith("/file"):
             key = path.split("/")[2]

@@ -41,6 +41,10 @@ import Testing
     }
     #expect(requests == 5)
     #expect(feed.failure != nil && feed.retry == 0)
+    await feed.play(interval: 10) { throw PaperError("private-host.local/notes") }
+    #expect(feed.failure?.contains("private-host") == false)
+    await feed.play(interval: 10) { throw HTTPFailure(status: 401) }
+    #expect(feed.failure?.contains("⌘1") == true)
     feed.reset()
     #expect(feed.failure == nil)
 }

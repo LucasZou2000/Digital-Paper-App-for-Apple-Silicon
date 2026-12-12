@@ -43,8 +43,9 @@ final class FolderSyncTests {
         try await pull(plan.filter { $0.kind == .download }, bytes: ink)
         let rest = try sync.plan(entries: documents)
         #expect(rest.map(\.kind) == [.upload])
+        let expected = page
         try await sync.run(rest, download: { _ in throw CancellationError() }, upload: { source, target in
-            #expect(source == book)
+            #expect(source == expected)
             #expect(target == "Document/Books/Math/矩阵 + 空间.PDF")
         }, progress: { index, _ in #expect(index == 1) })
     }
@@ -69,6 +70,33 @@ final class FolderSyncTests {
         #expect(try sync.plan(entries: later).isEmpty)
         let other = FolderSync(local: local, remote: sync.remote, deviceID: "B")
         #expect(try other.plan(entries: later).map(\.kind) == [.conflict])
+    }
+
+    @Test func explicitPullRechecksInkWithIdenticalSizeAndTimestamp() async throws {
+        var backup = sync
+        backup.onlyBackup = true
+        let edited = Data("%PDF-1.7\nnotes\n%%EOF".utf8)
+        #expect(edited.count == page.count)
+        let entries = [PaperEntry(id: "book", path: "Document/Books/Sub/Notes.pdf", isFolder: false,
+                                  size: Int64(page.count), modified: "unchanged")]
+        try await pull(sync.plan(entries: entries), bytes: page)
+        #expect(try sync.plan(entries: entries).isEmpty)
+        // A local-only path would be illegal to upload. Pull should never inspect it.
+        try page.write(to: local.appendingPathComponent("local:only.pdf"))
+        for i in 0..<2 {
+            let actions = try backup.plan(entries: entries)
+            #expect(actions.map(\.kind) == [.backup])
+            let report = try await backup.run(actions, download: { _ in edited }, upload: { _, _ in
+                Issue.record("Pull may not upload anything")
+            }, progress: { _, _ in })
+            #expect(report.saved == 1 - i)
+            #expect(report.unchanged == i)
+        }
+        #expect(try copies().count == 1)
+        #expect(try Data(contentsOf: local.appendingPathComponent("Sub/Notes.pdf")) == page)
+        #expect(try Data(contentsOf: #require(copies().first)) == edited)
+        let stale = try backup.plan(entries: entries)
+        await #expect(throws: (any Error).self) { try await pull(stale, bytes: page) }
     }
 
     @Test func missingTimestampAndConflictsDoNotDuplicateBackups() async throws {
@@ -118,6 +146,14 @@ final class FolderSyncTests {
         try page.write(to: late)
         await #expect(throws: (any Error).self) { try await pull(another, bytes: ink) }
         #expect(try Data(contentsOf: late) == page)
+    }
+
+    @Test func neverDownloadIntoAnExistingApplicationPackage() throws {
+        let bundle = local.appendingPathComponent("Example.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        #expect(throws: (any Error).self) {
+            try sync.plan(entries: [entry("Example.app/Contents/Book.pdf")])
+        }
     }
 
     @Test func refuseStaleUploadsAndIncompleteReplies() async throws {

@@ -47,7 +47,11 @@ actor Registration {
 
     func cancel() async {
         pending = nil
-        _ = try? await http.call("PUT", "/register/cleanup", timeout: 4)
+        // A dismissed pairing sheet cancels its caller. Let the short cleanup
+        // request finish independently so the PIN prompt can disappear too.
+        await Task {
+            _ = try? await http.call("PUT", "/register/cleanup", timeout: 4)
+        }.value
     }
 }
 
@@ -132,9 +136,24 @@ actor Reader {
 
     func download(_ file: PaperEntry) async throws -> Data {
         guard !file.isFolder, PaperEntry.validID(file.id) else { throw PaperError("请选择 PDF 文件。") }
-        let data = try await send("GET", "/documents/\(file.id)/file", timeout: 90).data
+        let reply = try await send("GET", "/documents/\(file.id)/file", timeout: 90)
+        guard reply.http.statusCode == 200, reply.http.value(forHTTPHeaderField: "Content-Range") == nil else {
+            throw PaperError("电子纸只返回了部分文件，请重试。")
+        }
+        let data = reply.data
         try Wire.validatePDF(data)
         return data
+    }
+
+    func saveLatest(_ file: PaperEntry, to url: URL) async throws {
+        guard url.isFileURL, !FileManager.default.fileExists(atPath: url.path) else {
+            throw PaperError("为保留原稿，副本需要使用新的文件名。")
+        }
+        let latest = try await lookup(file.path)
+        guard latest.id == file.id else { throw PaperError("电子纸上的文档已更换，请先刷新。") }
+        let bytes = try await download(latest)
+        try Task.checkCancellation()
+        try bytes.write(to: url, options: .withoutOverwriting)
     }
 
     func open(_ file: PaperEntry, page: Int) async throws {
@@ -173,14 +192,10 @@ actor Reader {
     }
 
     // Never PUT to an ID resolved from an existing path. The file may contain handwritten notes.
-    func uploadNew(_ url: URL, to path: String) async throws {
-        struct Created: Decodable { let document_id: String }
-        guard PaperEntry.validPath(path), path.lowercased().hasSuffix(".pdf"), url.isFileURL,
-              try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]).isRegularFile == true,
-              try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
-            throw PaperError("只能发送本机的 PDF 文件。")
+    func uploadNew(_ pdf: Data, to path: String) async throws {
+        guard PaperEntry.validPath(path), path.lowercased().hasSuffix(".pdf") else {
+            throw PaperError("只能发送 PDF 文件。")
         }
-        let pdf = try Data(contentsOf: url)
         try Wire.validatePDF(pdf)
         let name = (path as NSString).lastPathComponent.precomposedStringWithCanonicalMapping
         let folder = try await ensureFolder((path as NSString).deletingLastPathComponent)
@@ -193,10 +208,20 @@ actor Reader {
         let boundary = "PaperDesk-\(UUID().uuidString)"
         let data = Wire.multipart(filename: name, pdf: pdf, boundary: boundary)
         let fields = ["file_name": name, "parent_folder_id": folder.id, "document_source": ""]
+        try Task.checkCancellation()
+        // Once creation has started, cancellation takes effect between files.
+        // Interrupting between these requests would leave an empty record.
+        try await Task {
+            try await createDocument(fields, body: data, boundary: boundary)
+        }.value
+    }
+
+    private func createDocument(_ fields: [String: String], body: Data, boundary: String) async throws {
+        struct Created: Decodable { let document_id: String }
         let record = try await send("POST", "/documents2", body: JSONEncoder().encode(fields))
         let id = try record.decoded(Created.self).document_id
         guard PaperEntry.validID(id) else { throw PaperError("设备未返回有效的新文件编号。") }
-        try await send("PUT", "/documents/\(id)/file", body: data,
+        try await send("PUT", "/documents/\(id)/file", body: body,
                        type: "multipart/form-data; boundary=\(boundary)", timeout: 90)
     }
 }

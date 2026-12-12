@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 struct SyncAction: Identifiable, Sendable {
@@ -29,11 +28,12 @@ struct FolderSync: Sendable, Equatable {
     let local: URL
     let remote: String
     let deviceID: String
+    var onlyBackup = false
 
     private static let backups = "PaperDesk Backups"
 
     // A changed local hash also needs attention, even with an unchanged reader stamp.
-    private struct Stamp: Codable {
+    private struct Stamp: Codable, Equatable {
         let id: String
         let modified: String?
         let size: Int64?
@@ -53,7 +53,7 @@ struct FolderSync: Sendable, Equatable {
     }
 
     private var manifest: String {
-        let key = Self.hash(Data((deviceID + "\0" + remote).utf8))
+        let key = Wire.digest(Data((deviceID + "\0" + remote).utf8))
         return ".paperdesk-\(key).json"
     }
 
@@ -62,6 +62,27 @@ struct FolderSync: Sendable, Equatable {
         var files: [String: String] = [:]
         var documents: [String: PaperEntry] = [:]
         let prefix = remote + "/"
+        var needed = Set<String>()
+        for entry in entries where entry.path.hasPrefix(prefix) && !entry.isFolder {
+            try Task.checkCancellation()
+            let path = String(entry.path.dropFirst(prefix.count))
+            let key = path.lowercased()
+            guard key.hasSuffix(".pdf") else { continue }
+            try validate(path)
+            let parts = key.components(separatedBy: "/")
+            if parts.contains(where: { $0.hasPrefix(".") || $0 == Self.backups.lowercased() }) { continue }
+            guard documents.updateValue(entry, forKey: key) == nil else {
+                throw SyncError("设备中有同名文件：\(path)")
+            }
+            if onlyBackup {
+                var parent = ""
+                for part in parts {
+                    parent += part
+                    needed.insert(parent)
+                    parent += "/"
+                }
+            }
+        }
 
         func scan(_ url: URL, _ parent: String) throws {
             for child in try FileManager.default.contentsOfDirectory(
@@ -71,6 +92,7 @@ struct FolderSync: Sendable, Equatable {
                 let name = child.lastPathComponent
                 if name.lowercased() == Self.backups.lowercased() { continue }
                 let path = parent + name
+                if onlyBackup && !needed.contains(path.lowercased()) { continue }
                 switch try itemType(child) {
                 case .typeDirectory:
                     if try child.resourceValues(forKeys: [.isPackageKey]).isPackage != true {
@@ -87,19 +109,10 @@ struct FolderSync: Sendable, Equatable {
         }
         try scan(local, "")
 
-        for entry in entries where entry.path.hasPrefix(prefix) {
-            let path = String(entry.path.dropFirst(prefix.count))
-            guard path.lowercased().hasSuffix(".pdf") else { continue }
-            try validate(path)
-            if path.components(separatedBy: "/").contains(where: {
-                $0.hasPrefix(".") || $0.lowercased() == Self.backups.lowercased()
-            }) { continue }
-            if entry.isFolder {
+        if !onlyBackup {
+            for entry in entries where entry.isFolder && entry.path.hasPrefix(prefix) {
+                let path = String(entry.path.dropFirst(prefix.count))
                 guard files[path.lowercased()] == nil else { throw SyncError("设备上存在同名文件夹：\(path)") }
-                continue
-            }
-            guard documents.updateValue(entry, forKey: path.lowercased()) == nil else {
-                throw SyncError("设备中有同名文件：\(path)")
             }
         }
 
@@ -107,6 +120,7 @@ struct FolderSync: Sendable, Equatable {
         for key in Set(files.keys).union(documents.keys).sorted() {
             try Task.checkCancellation()
             let entry = documents[key]
+            if onlyBackup && entry == nil { continue }
             guard let relative = files[key] ?? entry.map({ String($0.path.dropFirst(prefix.count)) }) else { continue }
             let file = try child(relative)
             let digest = try files[key].map { _ in try fileHash(file) }
@@ -116,7 +130,8 @@ struct FolderSync: Sendable, Equatable {
                     guard try itemType(file) == nil else { throw SyncError("目标已存在：\(relative)") }
                     kind = .download
                 } else if let old = previous[key], old.localHash == digest {
-                    if old.matches(entry), try isPreserved(old) { continue }
+                    // A manual pull must also catch ink edits with unchanged size and date.
+                    if !onlyBackup, old.matches(entry), try isPreserved(old) { continue }
                     kind = .backup
                 } else {
                     kind = .conflict
@@ -134,7 +149,7 @@ struct FolderSync: Sendable, Equatable {
     @discardableResult
     func run(_ actions: [SyncAction],
              download: @Sendable (PaperEntry) async throws -> Data,
-             upload: @Sendable (URL, String) async throws -> Void,
+             upload: @Sendable (Data, String) async throws -> Void,
              progress: @Sendable (Int, String) async -> Void) async throws -> SyncReport {
         var report = SyncReport()
         var stamps = try loadManifest()
@@ -149,7 +164,7 @@ struct FolderSync: Sendable, Equatable {
                 let pdf = try await download(entry)
                 try Task.checkCancellation()
                 try Wire.validatePDF(pdf)
-                let digest = Self.hash(pdf)
+                let digest = Wire.digest(pdf)
                 let file = try child(path, createParents: true)
                 var backup: String?
                 if let original = action.localHash {
@@ -172,14 +187,18 @@ struct FolderSync: Sendable, Equatable {
                     try pdf.write(to: file, options: .withoutOverwriting)
                     report.downloaded += 1
                 }
-                stamps[key] = Stamp(id: entry.id, modified: entry.modified, size: entry.size,
-                                    localHash: action.localHash ?? digest, remoteHash: digest, backup: backup)
-                // Checkpoint every completed transfer so a cancelled batch can resume.
-                try JSONEncoder().encode(stamps).write(to: child(manifest), options: .atomic)
+                let stamp = Stamp(id: entry.id, modified: entry.modified, size: entry.size,
+                                  localHash: action.localHash ?? digest, remoteHash: digest, backup: backup)
+                // A repeat pull with identical ink should not rewrite a cloud manifest.
+                if stamps[key] != stamp {
+                    stamps[key] = stamp
+                    try JSONEncoder().encode(stamps).write(to: child(manifest), options: .atomic)
+                }
             } else {
                 let file = try child(path)
-                guard try fileHash(file) == action.localHash else { throw SyncError("本地文件有变化，请重新预览：\(path)") }
-                try await upload(file, remote + "/" + path)
+                guard let checksum = action.localHash else { throw SyncError("同步计划无效，请重新预览。") }
+                let bytes = try Wire.readLocal(file, matching: checksum)
+                try await upload(bytes, remote + "/" + path)
                 report.uploaded += 1
             }
             await progress(index + 1, path)
@@ -234,6 +253,9 @@ struct FolderSync: Sendable, Equatable {
                 guard type == (isParent ? .typeDirectory : .typeRegular) else {
                     throw SyncError("路径存在符号链接或类型冲突：\(path)")
                 }
+                if isParent, try url.resourceValues(forKeys: [.isPackageKey]).isPackage == true {
+                    throw SyncError("不能将文档写入应用或文件包：\(path)")
+                }
             } else if isParent && createParents {
                 try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
             }
@@ -242,10 +264,6 @@ struct FolderSync: Sendable, Equatable {
     }
 
     private func fileHash(_ url: URL) throws -> String {
-        Self.hash(try Data(contentsOf: url, options: .mappedIfSafe))
-    }
-
-    private static func hash(_ bytes: Data) -> String {
-        Data(SHA256.hash(data: bytes)).base64EncodedString().replacingOccurrences(of: "/", with: "_")
+        Wire.digest(try Data(contentsOf: url, options: .mappedIfSafe))
     }
 }

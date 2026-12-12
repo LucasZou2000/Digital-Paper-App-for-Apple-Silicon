@@ -84,7 +84,7 @@ struct LibraryView: View {
                 Group {
                     if let file = desk.current, !file.isFolder {
                         Preview(entry: file, device: desk.shelf == .reader ? desk.reader : nil)
-                            .id("\(desk.previewVersion):\(file.id)")
+                            .id(file.id)
                     } else { StartView() }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 if desk.busy || !desk.notice.isEmpty {
@@ -96,7 +96,8 @@ struct LibraryView: View {
                             } else { ProgressView().controlSize(.small) }
                             Text(desk.taskLabel).lineLimit(1).truncationMode(.middle)
                             Spacer()
-                            Button("停止") { desk.stop() }
+                            Button(desk.stopping ? "正在停止…" : "停止") { desk.stop() }
+                                .disabled(desk.stopping).help("若正在创建文档，会先完成当前文件")
                         } else {
                             Text(desk.notice).lineLimit(1).truncationMode(.middle)
                             Spacer()
@@ -117,9 +118,9 @@ struct LibraryView: View {
         .toolbar {
             ToolbarItemGroup {
                 Button { desk.chooseFolder() } label: { Label("打开文件夹", systemImage: "folder") }
-                    .help("打开本机文件夹")
+                    .help("打开本机文件夹").disabled(desk.busy)
                 Button { desk.choosePDFs(send: false) } label: { Label("打开 PDF", systemImage: "doc.badge.plus") }
-                    .help("打开本机 PDF")
+                    .help("打开本机 PDF").disabled(desk.busy)
             }
             ToolbarItemGroup {
                 Button { desk.choosePDFs(send: true) } label: { Label("发送", systemImage: "arrow.up.doc") }
@@ -155,7 +156,8 @@ struct LibraryView: View {
             return true
         } isTargeted: { targeted = $0 }
         .onAppear {
-            if desk.shelf == .local, desk.directory == nil, let path = UserDefaults.standard.string(forKey: "library"),
+            if desk.shelf == .local, desk.directory == nil, desk.listing == nil,
+               let path = UserDefaults.standard.string(forKey: "library"),
                FileManager.default.fileExists(atPath: path) {
                 desk.showLocal(URL(fileURLWithPath: path, isDirectory: true))
             }
@@ -199,6 +201,7 @@ private struct ShelfView: View {
                 Text(desk.folderName).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
                     .help(desk.shelf == .local ? desk.directory?.path ?? "" : desk.remote)
                 Spacer()
+                if desk.listing != nil { ProgressView().controlSize(.small) }
                 if desk.shelf == .reader && desk.connected {
                     Button { desk.sheet = .newFolder } label: { Image(systemName: "folder.badge.plus") }
                         .disabled(desk.busy).help("新建电子纸文件夹")
@@ -227,7 +230,10 @@ private struct ShelfView: View {
                                 Image(systemName: "doc.text").font(.title3)
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(file.displayName).lineLimit(2)
-                                    if let bytes = file.size {
+                                    if desk.shelf == .reader && !desk.query.isEmpty {
+                                        Text(file.parent).lineLimit(1).truncationMode(.middle)
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    } else if let bytes = file.size {
                                         Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
                                             .font(.caption).foregroundStyle(.secondary)
                                     }

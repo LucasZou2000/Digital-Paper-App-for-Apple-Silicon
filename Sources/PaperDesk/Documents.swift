@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 struct PaperEntry: Identifiable, Hashable, Sendable, Decodable {
     let id: String
@@ -7,13 +8,15 @@ struct PaperEntry: Identifiable, Hashable, Sendable, Decodable {
     let size: Int64?
     let modified: String?
 
-    var name: String { (path as NSString).lastPathComponent }
-    var parent: String { (path as NSString).deletingLastPathComponent }
+    let name: String
+    let parent: String
     var displayName: String { isFolder ? name : (name as NSString).deletingPathExtension }
 
     init(id: String, path: String, isFolder: Bool, size: Int64? = nil, modified: String? = nil) {
         self.id = id
         self.path = path
+        self.name = (path as NSString).lastPathComponent
+        self.parent = (path as NSString).deletingLastPathComponent
         self.isFolder = isFolder
         self.size = size
         self.modified = modified
@@ -53,14 +56,30 @@ struct PaperEntry: Identifiable, Hashable, Sendable, Decodable {
         }
     }
 
+    static func byName(_ lhs: Self, _ rhs: Self) -> Bool {
+        if lhs.isFolder != rhs.isFolder { return lhs.isFolder }
+        let order = lhs.name.localizedStandardCompare(rhs.name)
+        return order == .orderedSame ? lhs.path < rhs.path : order == .orderedAscending
+    }
+
+    // Directory enumeration may block on a cloud or network file provider.
+    static func readDirectory(_ directory: URL) async throws -> [PaperEntry] {
+        try localContents(directory)
+    }
+
     static func localContents(_ directory: URL) throws -> [PaperEntry] {
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .isPackageKey]
-        return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys),
+        let root = directory.resolvingSymlinksInPath()
+        return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys),
                                                            options: [.skipsHiddenFiles]).compactMap { url in
+            try Task.checkCancellation()
             guard let values = try? url.resourceValues(forKeys: keys), values.isSymbolicLink != true,
                   values.isPackage != true, values.isDirectory == true ||
                   (values.isRegularFile == true && url.pathExtension.lowercased() == "pdf") else { return nil }
-            return Self(id: url.path, path: url.path, isFolder: values.isDirectory == true,
+            // FileManager may enumerate /var as /private/var. Keep the same
+            // spelling as the selected root for selection and parent navigation.
+            let path = directory.appendingPathComponent(url.lastPathComponent, isDirectory: values.isDirectory == true).path
+            return Self(id: path, path: path, isFolder: values.isDirectory == true,
                         size: values.fileSize.map(Int64.init))
         }
     }
@@ -110,9 +129,29 @@ enum Wire {
         return String(pair)
     }
 
+    static func digest(_ bytes: Data) -> String {
+        Data(SHA256.hash(data: bytes)).base64EncodedString().replacingOccurrences(of: "/", with: "_")
+    }
+
+    static func readLocal(_ url: URL, matching expected: String? = nil) throws -> Data {
+        try Task.checkCancellation()
+        guard url.isFileURL,
+              try FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeRegular
+        else { throw PaperError("请选择常规 PDF 文件。") }
+        let bytes = try Data(contentsOf: url)
+        try validatePDF(bytes)
+        if let expected, digest(bytes) != expected {
+            throw PaperError("本地文件在预览后发生了变化，请重新检查：\(url.lastPathComponent)")
+        }
+        try Task.checkCancellation()
+        return bytes
+    }
+
+    // An earlier EOF may still be present after an interrupted incremental ink save.
     static func validatePDF(_ data: Data) throws {
         guard data.prefix(1024).range(of: Data("%PDF-".utf8)) != nil,
-              data.suffix(4096).range(of: Data("%%EOF".utf8)) != nil else {
+              let end = data.suffix(4096).range(of: Data("%%EOF".utf8), options: .backwards),
+              data[end.upperBound...].allSatisfy({ [0, 9, 10, 12, 13, 32].contains($0) }) else {
             throw PaperError("PDF 数据不完整，已停止传输。")
         }
     }
@@ -126,6 +165,12 @@ struct SendPlan: Sendable {
         let url: URL
         let bytes: Int64
         let skip: String?
+        fileprivate let digest: String?
+
+        func reviewedBytes() async throws -> Data {
+            guard let digest else { throw PaperError("请重新检查发送清单。") }
+            return try Wire.readLocal(url, matching: digest)
+        }
     }
 
     let target: String
@@ -141,17 +186,22 @@ struct SendPlan: Sendable {
             let key = path.lowercased()
             let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
             let skip: String?
+            var digest: String?
             if !PaperEntry.validPath(path) || !url.isFileURL || url.pathExtension.lowercased() != "pdf"
                 || info?.isSymbolicLink == true || info?.isRegularFile != true || (info?.fileSize ?? 0) == 0 {
                 skip = "文件不可用"
             } else if occupied.contains(key) {
                 skip = "设备已有"
-            } else if !planned.insert(key).inserted {
+            } else if planned.contains(key) {
                 skip = "清单重名"
-            } else {
+            } else if let bytes = try? Wire.readLocal(url) {
+                planned.insert(key)
+                digest = Wire.digest(bytes)
                 skip = nil
+            } else {
+                skip = "无法读取或 PDF 不完整"
             }
-            return Item(id: i, url: url, bytes: Int64(info?.fileSize ?? 0), skip: skip)
+            return Item(id: i, url: url, bytes: Int64(info?.fileSize ?? 0), skip: skip, digest: digest)
         }
     }
 }
