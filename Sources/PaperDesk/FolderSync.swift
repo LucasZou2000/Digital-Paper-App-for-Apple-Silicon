@@ -29,6 +29,7 @@ struct FolderSync: Sendable, Equatable {
     let local: URL
     let remote: String
     let deviceID: String
+    var onlyBackup = false
 
     private static let backups = "PaperDesk Backups"
 
@@ -62,6 +63,27 @@ struct FolderSync: Sendable, Equatable {
         var files: [String: String] = [:]
         var documents: [String: PaperEntry] = [:]
         let prefix = remote + "/"
+        var needed = Set<String>()
+        for entry in entries where entry.path.hasPrefix(prefix) && !entry.isFolder {
+            try Task.checkCancellation()
+            let path = String(entry.path.dropFirst(prefix.count))
+            let key = path.lowercased()
+            guard key.hasSuffix(".pdf") else { continue }
+            try validate(path)
+            let parts = key.components(separatedBy: "/")
+            if parts.contains(where: { $0.hasPrefix(".") || $0 == Self.backups.lowercased() }) { continue }
+            guard documents.updateValue(entry, forKey: key) == nil else {
+                throw SyncError("设备中有同名文件：\(path)")
+            }
+            if onlyBackup {
+                var parent = ""
+                for part in parts {
+                    parent += part
+                    needed.insert(parent)
+                    parent += "/"
+                }
+            }
+        }
 
         func scan(_ url: URL, _ parent: String) throws {
             for child in try FileManager.default.contentsOfDirectory(
@@ -71,6 +93,7 @@ struct FolderSync: Sendable, Equatable {
                 let name = child.lastPathComponent
                 if name.lowercased() == Self.backups.lowercased() { continue }
                 let path = parent + name
+                if onlyBackup && !needed.contains(path.lowercased()) { continue }
                 switch try itemType(child) {
                 case .typeDirectory:
                     if try child.resourceValues(forKeys: [.isPackageKey]).isPackage != true {
@@ -87,19 +110,10 @@ struct FolderSync: Sendable, Equatable {
         }
         try scan(local, "")
 
-        for entry in entries where entry.path.hasPrefix(prefix) {
-            let path = String(entry.path.dropFirst(prefix.count))
-            guard path.lowercased().hasSuffix(".pdf") else { continue }
-            try validate(path)
-            if path.components(separatedBy: "/").contains(where: {
-                $0.hasPrefix(".") || $0.lowercased() == Self.backups.lowercased()
-            }) { continue }
-            if entry.isFolder {
+        if !onlyBackup {
+            for entry in entries where entry.isFolder && entry.path.hasPrefix(prefix) {
+                let path = String(entry.path.dropFirst(prefix.count))
                 guard files[path.lowercased()] == nil else { throw SyncError("设备上存在同名文件夹：\(path)") }
-                continue
-            }
-            guard documents.updateValue(entry, forKey: path.lowercased()) == nil else {
-                throw SyncError("设备中有同名文件：\(path)")
             }
         }
 
@@ -107,6 +121,7 @@ struct FolderSync: Sendable, Equatable {
         for key in Set(files.keys).union(documents.keys).sorted() {
             try Task.checkCancellation()
             let entry = documents[key]
+            if onlyBackup && entry == nil { continue }
             guard let relative = files[key] ?? entry.map({ String($0.path.dropFirst(prefix.count)) }) else { continue }
             let file = try child(relative)
             let digest = try files[key].map { _ in try fileHash(file) }
@@ -116,7 +131,8 @@ struct FolderSync: Sendable, Equatable {
                     guard try itemType(file) == nil else { throw SyncError("目标已存在：\(relative)") }
                     kind = .download
                 } else if let old = previous[key], old.localHash == digest {
-                    if old.matches(entry), try isPreserved(old) { continue }
+                    // A manual pull must also catch ink edits with unchanged size and date.
+                    if !onlyBackup, old.matches(entry), try isPreserved(old) { continue }
                     kind = .backup
                 } else {
                     kind = .conflict
