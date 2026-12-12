@@ -3,24 +3,17 @@ import PDFKit
 import CryptoKit
 
 private struct PDFSurface: NSViewRepresentable {
-    let pdf: PDFView
-    func makeNSView(context: Context) -> PDFView { pdf }
-    func updateNSView(_ nsView: PDFView, context: Context) {}
+    let pdf: PaperView
+    func makeNSView(context: Context) -> PaperView { pdf }
+    func updateNSView(_ nsView: PaperView, context: Context) {}
 }
 
-private final class PageController: ObservableObject {
-    let view = PDFView()
+@MainActor private final class PageController: ObservableObject {
+    let view = PaperView()
     @Published var index = 1
     @Published var noteCount = 0
     @Published var jump = ""
     var count: Int { view.document?.pageCount ?? 0 }
-
-    init() {
-        view.displayMode = .singlePageContinuous
-        view.displaysPageBreaks = true
-        view.autoScales = true
-        view.backgroundColor = .windowBackgroundColor
-    }
 
     func update() {
         guard let doc = view.document, let page = view.currentPage else { return }
@@ -125,7 +118,7 @@ struct Preview: View {
             Divider()
             controls.disabled(!ready)
         }
-        .onReceive(NotificationCenter.default.publisher(for: .PDFViewPageChanged, object: pages.view)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: PaperView.pageChanged, object: pages.view)) { _ in
             pages.update()
             if ready { UserDefaults.standard.set(pages.index, forKey: positionKey) }
         }
@@ -149,13 +142,13 @@ struct Preview: View {
                         }
                     }
             }
-            Button { pages.view.goToPreviousPage(nil) } label: {
+            Button { pages.view.turn(-1) } label: {
                 Image(systemName: "chevron.left")
             }.disabled(pages.index <= 1).help("上一页")
             TextField("页码", text: $pages.jump).frame(width: 50)
                 .multilineTextAlignment(.center).onSubmit { pages.go() }
             Text("/ \(String(pages.count))").monospacedDigit().foregroundStyle(.secondary)
-            Button { pages.view.goToNextPage(nil) } label: {
+            Button { pages.view.turn(1) } label: {
                 Image(systemName: "chevron.right")
             }.disabled(pages.index >= pages.count).help("下一页")
             Spacer()
@@ -177,9 +170,9 @@ struct Preview: View {
                 }
             }
             Divider().frame(height: 16)
-            Button { pages.view.zoomOut(nil) } label: { Image(systemName: "minus.magnifyingglass") }.help("缩小")
+            Button { pages.view.scaleFactor /= 1.2 } label: { Image(systemName: "minus.magnifyingglass") }.help("缩小")
             Button { pages.view.autoScales = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }.help("自动适应")
-            Button { pages.view.zoomIn(nil) } label: { Image(systemName: "plus.magnifyingglass") }.help("放大")
+            Button { pages.view.scaleFactor *= 1.2 } label: { Image(systemName: "plus.magnifyingglass") }.help("放大")
         }
         .buttonStyle(.borderless).padding(.horizontal, 18).frame(height: 42)
     }

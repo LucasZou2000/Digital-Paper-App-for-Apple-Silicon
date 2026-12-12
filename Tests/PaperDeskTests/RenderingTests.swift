@@ -53,10 +53,10 @@ import PDFKit
         let bytes = try #require(bitmap.representation(using: .png, properties: [:]))
         try bytes.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name + ".png"))
     }
-    // PDFView presents tiled layers which may not appear in off-screen bitmaps.
+    // AppKit can omit layers from off-screen bitmaps.
     // Verify its live document and layout separately from PDFKit page rasterization.
-    func surface(_ node: NSView) -> PDFView? {
-        if let pdf = node as? PDFView { return pdf }
+    func surface(_ node: NSView) -> PaperView? {
+        if let pdf = node as? PaperView { return pdf }
         for child in node.subviews {
             if let found = surface(child) { return found }
         }

@@ -30,8 +30,8 @@ import PDFKit
         await waitFor("restore exactly one library") { visible("library").count == 1 }
     }
 
-    private static func surface(_ view: NSView?) -> PDFView? {
-        if let pdf = view as? PDFView { return pdf }
+    private static func surface(_ view: NSView?) -> PaperView? {
+        if let pdf = view as? PaperView { return pdf }
         for child in view?.subviews ?? [] {
             if let pdf = surface(child) { return pdf }
         }
@@ -42,7 +42,7 @@ import PDFKit
         let file = URL(fileURLWithPath: path).standardizedFileURL
         desk.showLocal(file.deletingLastPathComponent(), root: false, select: file.path)
         await desk.listing?.value
-        func reader() -> PDFView? { surface(visible("library").first?.contentView) }
+        func reader() -> PaperView? { surface(visible("library").first?.contentView) }
         await waitFor("PDF view") { reader()?.currentPage != nil }
         guard let pdf = reader(), let doc = pdf.document, doc.pageCount >= 3 else { fail("need a multi-page PDF") }
         let index = doc.pageCount / 2
@@ -70,8 +70,11 @@ import PDFKit
             if let path = ProcessInfo.processInfo.environment["PAPERDESK_TEST_PDF"] {
                 await checkReading(desk, path: path)
             }
+            weak var oldReader = surface(visible("library").first?.contentView)
+            weak var oldDocument = oldReader?.document
             desk.closePreview()
             await waitFor("release the preview") { surface(visible("library").first?.contentView) == nil }
+            await waitFor("release the view and its PDF") { oldReader == nil && oldDocument == nil }
             desk.device.move(to: "Document/Books")
             desk.device.query = "A4"
             for _ in 0..<3 {
