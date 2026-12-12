@@ -61,6 +61,7 @@ actor Reader {
     private var cookie: String?
     private var login: Task<Void, Error>?
     private var pngOnly = false
+    nonisolated let previews = PreviewCache()
 
     init(_ address: ReaderAddress, identity: PaperIdentity) {
         self.identity = identity
@@ -87,17 +88,17 @@ actor Reader {
 
     @discardableResult
     private func send(_ method: String, _ path: String, body: Data? = nil, type: String = "application/json",
-                      timeout: TimeInterval? = nil) async throws -> Reply {
+                      timeout: TimeInterval? = nil, preview: PreviewSink? = nil) async throws -> Reply {
         guard let cookie else { throw PaperError("请先连接电子纸。") }
         try Task.checkCancellation()
         do {
-            return try await http.call(method, path, cookie: cookie, body: body, type: type, timeout: timeout)
+            return try await http.call(method, path, cookie: cookie, body: body, type: type, timeout: timeout, preview: preview)
         } catch let error as HTTPFailure where method == "GET" && error.status == 401 {
             // Retry only a read, exactly once. A POST/PUT may already have taken effect.
             try Task.checkCancellation()
             if self.cookie == cookie { try await authenticate() }
             try Task.checkCancellation()
-            return try await http.call(method, path, cookie: self.cookie, timeout: timeout)
+            return try await http.call(method, path, cookie: self.cookie, timeout: timeout, preview: preview)
         }
     }
 
@@ -134,6 +135,13 @@ actor Reader {
         return result
     }
 
+    func preview(_ file: PaperEntry) async throws -> Data {
+        guard !file.isFolder, PaperEntry.validID(file.id) else { throw PaperError("请选择 PDF 文件。") }
+        return try await previews.load(file) { sink in
+            try await self.send("GET", "/documents/\(file.id)/file", timeout: 90, preview: sink)
+        }
+    }
+
     func download(_ file: PaperEntry) async throws -> Data {
         guard !file.isFolder, PaperEntry.validID(file.id) else { throw PaperError("请选择 PDF 文件。") }
         let reply = try await send("GET", "/documents/\(file.id)/file", timeout: 90)
@@ -152,6 +160,7 @@ actor Reader {
         let latest = try await lookup(file.path)
         guard latest.id == file.id else { throw PaperError("电子纸上的文档已更换，请先刷新。") }
         let bytes = try await download(latest)
+        previews.invalidate(file.id)
         try Task.checkCancellation()
         try bytes.write(to: url, options: .withoutOverwriting)
     }

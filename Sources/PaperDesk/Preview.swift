@@ -3,24 +3,17 @@ import PDFKit
 import CryptoKit
 
 private struct PDFSurface: NSViewRepresentable {
-    let pdf: PDFView
-    func makeNSView(context: Context) -> PDFView { pdf }
-    func updateNSView(_ nsView: PDFView, context: Context) {}
+    let pdf: PaperView
+    func makeNSView(context: Context) -> PaperView { pdf }
+    func updateNSView(_ nsView: PaperView, context: Context) {}
 }
 
-private final class PageController: ObservableObject {
-    let view = PDFView()
+@MainActor private final class PageController: ObservableObject {
+    let view = PaperView()
     @Published var index = 1
     @Published var noteCount = 0
     @Published var jump = ""
     var count: Int { view.document?.pageCount ?? 0 }
-
-    init() {
-        view.displayMode = .singlePageContinuous
-        view.displaysPageBreaks = true
-        view.autoScales = true
-        view.backgroundColor = .windowBackgroundColor
-    }
 
     func update() {
         guard let doc = view.document, let page = view.currentPage else { return }
@@ -67,7 +60,11 @@ struct Preview: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Image(systemName: "doc.richtext").foregroundStyle(.secondary)
+                Button { desk.closePreview() } label: {
+                    Label("收起", systemImage: "sidebar.right")
+                }
+                .keyboardShortcut(finding || bookmarks || marks ? nil : .cancelAction)
+                .help("收起预览，返回双栏（Esc）")
                 Text(entry.name).lineLimit(1).truncationMode(.middle).font(.headline).help(entry.path)
                 Spacer()
                 if ready && loading { ProgressView().controlSize(.small) }
@@ -121,11 +118,16 @@ struct Preview: View {
             Divider()
             controls.disabled(!ready)
         }
-        .onReceive(NotificationCenter.default.publisher(for: .PDFViewPageChanged, object: pages.view)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: PaperView.pageChanged, object: pages.view)) { _ in
             pages.update()
             if ready { UserDefaults.standard.set(pages.index, forKey: positionKey) }
         }
         .task(id: "\(desk.previewVersion)-\(reload)") { await load() }
+        .onDisappear {
+            pages.view.document?.cancelFindString()
+            pages.view.document = nil
+            ready = false
+        }
     }
 
     private var controls: some View {
@@ -140,13 +142,13 @@ struct Preview: View {
                         }
                     }
             }
-            Button { pages.view.goToPreviousPage(nil) } label: {
+            Button { pages.view.turn(-1) } label: {
                 Image(systemName: "chevron.left")
             }.disabled(pages.index <= 1).help("上一页")
             TextField("页码", text: $pages.jump).frame(width: 50)
                 .multilineTextAlignment(.center).onSubmit { pages.go() }
             Text("/ \(String(pages.count))").monospacedDigit().foregroundStyle(.secondary)
-            Button { pages.view.goToNextPage(nil) } label: {
+            Button { pages.view.turn(1) } label: {
                 Image(systemName: "chevron.right")
             }.disabled(pages.index >= pages.count).help("下一页")
             Spacer()
@@ -168,9 +170,9 @@ struct Preview: View {
                 }
             }
             Divider().frame(height: 16)
-            Button { pages.view.zoomOut(nil) } label: { Image(systemName: "minus.magnifyingglass") }.help("缩小")
+            Button { pages.view.scaleFactor /= 1.2 } label: { Image(systemName: "minus.magnifyingglass") }.help("缩小")
             Button { pages.view.autoScales = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }.help("自动适应")
-            Button { pages.view.zoomIn(nil) } label: { Image(systemName: "plus.magnifyingglass") }.help("放大")
+            Button { pages.view.scaleFactor *= 1.2 } label: { Image(systemName: "plus.magnifyingglass") }.help("放大")
         }
         .buttonStyle(.borderless).padding(.horizontal, 18).frame(height: 42)
     }
@@ -182,11 +184,13 @@ struct Preview: View {
             failure = nil
             let doc: PDFDocument?
             if let device {
-                let data = try await device.download(entry)
+                let data = try await device.preview(entry)
                 try Task.checkCancellation()
                 doc = PDFDocument(data: data)
             } else {
-                doc = PDFDocument(url: URL(fileURLWithPath: entry.path))
+                let url = try await PreviewPolicy.localURL(for: entry)
+                try Task.checkCancellation()
+                doc = PDFDocument(url: url)
             }
             guard let doc, !doc.isLocked, doc.pageCount > 0 else {
                 throw PaperError("PDF 受密码保护或无法预览。")

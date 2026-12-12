@@ -40,6 +40,8 @@ final class FolderSyncTests {
         let documents = [entry("New/Reader.pdf"), entry(".private.pdf"), entry("PaperDesk Backups/B.pdf")]
         let plan = try sync.plan(entries: documents)
         #expect(plan.map(\.kind) == [.upload, .download])
+        #expect(plan.map(\.localPath) == ["Math/矩阵 + 空间.PDF", nil])
+        #expect(plan.map(\.readerPath) == [nil, "New/Reader.pdf"])
         try await pull(plan.filter { $0.kind == .download }, bytes: ink)
         let rest = try sync.plan(entries: documents)
         #expect(rest.map(\.kind) == [.upload])
@@ -104,6 +106,8 @@ final class FolderSyncTests {
         let unstamped = [entry("test.pdf", stamp: nil)]
         let first = try sync.plan(entries: unstamped)
         #expect(first.map(\.kind) == [.conflict])
+        #expect(first.first?.localPath == "Test.pdf")
+        #expect(first.first?.readerPath == "test.pdf")
         try await pull(first, bytes: page)
         #expect(try copies().isEmpty)
         for _ in 1...2 {

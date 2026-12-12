@@ -5,7 +5,7 @@ import SwiftUI
 // PDFKit performs the search incrementally. Only retain a bounded set of results.
 @MainActor final class TextFinder: ObservableObject {
     private var subscriptions = Set<AnyCancellable>()
-    private weak var view: PDFView?
+    private weak var view: PaperView?
     private weak var document: PDFDocument?
     private var matches = [PDFSelection]()
     private let limit = 500
@@ -19,7 +19,7 @@ import SwiftUI
         return "\(position) / \(count)" + (count == limit ? "+" : "")
     }
 
-    func find(_ text: String, in view: PDFView) {
+    func find(_ text: String, in view: PaperView) {
         clear()
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty, let document = view.document else { return }
@@ -52,7 +52,7 @@ import SwiftUI
         guard !matches.isEmpty, view?.document === document else { return }
         let index = (position - 1 + step + count) % count
         position = index + 1
-        view?.setCurrentSelection(matches[index], animate: false)
+        view?.setCurrentSelection(matches[index])
         view?.go(to: matches[index])
     }
 
@@ -64,7 +64,7 @@ import SwiftUI
 
     func clear() {
         stop()
-        if view?.document === document { view?.clearSelection() }
+        if view?.document === document { view?.setCurrentSelection(nil) }
         view = nil
         document = nil
         matches.removeAll()
@@ -75,7 +75,7 @@ import SwiftUI
 }
 
 struct FindBar: View {
-    let pdf: PDFView
+    let pdf: PaperView
     @Binding var presented: Bool
     @StateObject private var finder = TextFinder()
     @ViewState private var text = ""

@@ -22,6 +22,9 @@ codesign --verify --strict "$app"
 lipo "$out/MacOS/PaperDesk" -verify_arch arm64
 mkdir -p dist
 ditto -c -k --norsrc --noextattr --keepParent "$app" dist/PaperDesk-arm64.zip
+ditto -x -k dist/PaperDesk-arm64.zip "$stage/unpacked"
+codesign --verify --strict --deep "$stage/unpacked/PaperDesk.app"
+diff -rq "$app" "$stage/unpacked/PaperDesk.app"
 ditto "$app" dist/PaperDesk.app
 codesign --verify dist/PaperDesk.app
 (cd dist && shasum -a 256 PaperDesk-arm64.zip > SHA256SUMS.txt)
