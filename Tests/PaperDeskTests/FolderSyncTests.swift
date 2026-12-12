@@ -43,8 +43,9 @@ final class FolderSyncTests {
         try await pull(plan.filter { $0.kind == .download }, bytes: ink)
         let rest = try sync.plan(entries: documents)
         #expect(rest.map(\.kind) == [.upload])
+        let expected = page
         try await sync.run(rest, download: { _ in throw CancellationError() }, upload: { source, target in
-            #expect(source == book)
+            #expect(source == expected)
             #expect(target == "Document/Books/Math/矩阵 + 空间.PDF")
         }, progress: { index, _ in #expect(index == 1) })
     }

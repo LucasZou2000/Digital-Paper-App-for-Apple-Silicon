@@ -96,7 +96,8 @@ struct LibraryView: View {
                             } else { ProgressView().controlSize(.small) }
                             Text(desk.taskLabel).lineLimit(1).truncationMode(.middle)
                             Spacer()
-                            Button("停止") { desk.stop() }
+                            Button(desk.stopping ? "正在停止…" : "停止") { desk.stop() }
+                                .disabled(desk.stopping).help("若正在创建文档，会先完成当前文件")
                         } else {
                             Text(desk.notice).lineLimit(1).truncationMode(.middle)
                             Spacer()

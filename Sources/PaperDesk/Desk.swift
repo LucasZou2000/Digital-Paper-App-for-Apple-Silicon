@@ -51,6 +51,7 @@ enum DeskSheet: String, Identifiable {
     @Published var sheet: DeskSheet?
     @Published var error: String?
     @Published var taskLabel = ""
+    @Published private(set) var stopping = false
     @Published var progress: Double?
     @Published var notice = "" { didSet { backupFolder = nil } }
     @Published private(set) var backupFolder: URL?
@@ -244,16 +245,22 @@ enum DeskSheet: String, Identifiable {
         taskLabel = label
         notice = ""
         job = Task {
-            defer { job = nil; progress = nil; taskLabel = "" }
+            defer { job = nil; progress = nil; taskLabel = ""; stopping = false }
             do { try await action() }
             catch {
-                if Task.isCancelled { notice = "任务已停止，已完成的项目会保留" }
+                if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    notice = "任务已停止，已完成的项目会保留。请刷新后查看。"
+                }
                 else { self.error = error.localizedDescription }
             }
         }
     }
 
-    func stop() { job?.cancel() }
+    func stop() {
+        guard let job else { return }
+        stopping = true
+        job.cancel()
+    }
 
     func newFolder(_ name: String) {
         guard let reader else { return }
@@ -279,7 +286,8 @@ enum DeskSheet: String, Identifiable {
                 let path = plan.target + "/" + file.url.lastPathComponent
                 self.taskLabel = "发送 \(n+1)/\(files.count) · \(file.url.lastPathComponent)"
                 self.progress = Double(n) / Double(files.count)
-                try await reader.uploadNew(file.url, to: path)
+                let bytes = try await file.reviewedBytes()
+                try await reader.uploadNew(bytes, to: path)
             }
             self.progress = 1
             try await self.reloadRemote(reader)

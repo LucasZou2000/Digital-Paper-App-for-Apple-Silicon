@@ -76,9 +76,10 @@ struct TransferView: View {
         .onDisappear { desk.pending = [] }
         .task(id: target) {
             let folder = target, urls = desk.pending, entries = desk.index
-            let result = await Task.detached(priority: .userInitiated) {
+            let work = Task.detached(priority: .userInitiated) {
                 SendPlan(urls, to: folder, existing: entries)
-            }.value
+            }
+            let result = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
             if !Task.isCancelled { preview = result }
         }
     }

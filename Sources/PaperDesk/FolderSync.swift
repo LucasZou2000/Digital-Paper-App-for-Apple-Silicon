@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 struct SyncAction: Identifiable, Sendable {
@@ -54,7 +53,7 @@ struct FolderSync: Sendable, Equatable {
     }
 
     private var manifest: String {
-        let key = Self.hash(Data((deviceID + "\0" + remote).utf8))
+        let key = Wire.digest(Data((deviceID + "\0" + remote).utf8))
         return ".paperdesk-\(key).json"
     }
 
@@ -150,7 +149,7 @@ struct FolderSync: Sendable, Equatable {
     @discardableResult
     func run(_ actions: [SyncAction],
              download: @Sendable (PaperEntry) async throws -> Data,
-             upload: @Sendable (URL, String) async throws -> Void,
+             upload: @Sendable (Data, String) async throws -> Void,
              progress: @Sendable (Int, String) async -> Void) async throws -> SyncReport {
         var report = SyncReport()
         var stamps = try loadManifest()
@@ -165,7 +164,7 @@ struct FolderSync: Sendable, Equatable {
                 let pdf = try await download(entry)
                 try Task.checkCancellation()
                 try Wire.validatePDF(pdf)
-                let digest = Self.hash(pdf)
+                let digest = Wire.digest(pdf)
                 let file = try child(path, createParents: true)
                 var backup: String?
                 if let original = action.localHash {
@@ -194,8 +193,9 @@ struct FolderSync: Sendable, Equatable {
                 try JSONEncoder().encode(stamps).write(to: child(manifest), options: .atomic)
             } else {
                 let file = try child(path)
-                guard try fileHash(file) == action.localHash else { throw SyncError("本地文件有变化，请重新预览：\(path)") }
-                try await upload(file, remote + "/" + path)
+                guard let checksum = action.localHash else { throw SyncError("同步计划无效，请重新预览。") }
+                let bytes = try Wire.readLocal(file, matching: checksum)
+                try await upload(bytes, remote + "/" + path)
                 report.uploaded += 1
             }
             await progress(index + 1, path)
@@ -258,10 +258,6 @@ struct FolderSync: Sendable, Equatable {
     }
 
     private func fileHash(_ url: URL) throws -> String {
-        Self.hash(try Data(contentsOf: url, options: .mappedIfSafe))
-    }
-
-    private static func hash(_ bytes: Data) -> String {
-        Data(SHA256.hash(data: bytes)).base64EncodedString().replacingOccurrences(of: "/", with: "_")
+        Wire.digest(try Data(contentsOf: url, options: .mappedIfSafe))
     }
 }

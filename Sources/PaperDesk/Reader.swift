@@ -192,14 +192,10 @@ actor Reader {
     }
 
     // Never PUT to an ID resolved from an existing path. The file may contain handwritten notes.
-    func uploadNew(_ url: URL, to path: String) async throws {
-        struct Created: Decodable { let document_id: String }
-        guard PaperEntry.validPath(path), path.lowercased().hasSuffix(".pdf"), url.isFileURL,
-              try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]).isRegularFile == true,
-              try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
-            throw PaperError("只能发送本机的 PDF 文件。")
+    func uploadNew(_ pdf: Data, to path: String) async throws {
+        guard PaperEntry.validPath(path), path.lowercased().hasSuffix(".pdf") else {
+            throw PaperError("只能发送 PDF 文件。")
         }
-        let pdf = try Data(contentsOf: url)
         try Wire.validatePDF(pdf)
         let name = (path as NSString).lastPathComponent.precomposedStringWithCanonicalMapping
         let folder = try await ensureFolder((path as NSString).deletingLastPathComponent)
@@ -212,10 +208,20 @@ actor Reader {
         let boundary = "PaperDesk-\(UUID().uuidString)"
         let data = Wire.multipart(filename: name, pdf: pdf, boundary: boundary)
         let fields = ["file_name": name, "parent_folder_id": folder.id, "document_source": ""]
+        try Task.checkCancellation()
+        // Once creation has started, cancellation takes effect between files.
+        // Interrupting between these requests would leave an empty record.
+        try await Task {
+            try await createDocument(fields, body: data, boundary: boundary)
+        }.value
+    }
+
+    private func createDocument(_ fields: [String: String], body: Data, boundary: String) async throws {
+        struct Created: Decodable { let document_id: String }
         let record = try await send("POST", "/documents2", body: JSONEncoder().encode(fields))
         let id = try record.decoded(Created.self).document_id
         guard PaperEntry.validID(id) else { throw PaperError("设备未返回有效的新文件编号。") }
-        try await send("PUT", "/documents/\(id)/file", body: data,
+        try await send("PUT", "/documents/\(id)/file", body: body,
                        type: "multipart/form-data; boundary=\(boundary)", timeout: 90)
     }
 }

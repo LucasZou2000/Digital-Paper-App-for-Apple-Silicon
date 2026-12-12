@@ -100,3 +100,26 @@ import Foundation
     #expect(plan.items.compactMap(\.skip) == ["设备已有", "清单重名", "文件不可用", "文件不可用"])
     #expect(SendPlan(files, to: "Document/Notes", existing: existing).uploads.count == 2)
 }
+
+@Test func sendReadsExactlyTheBytesReviewedEvenWithSameSizeEdits() async throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+    let url = root.appendingPathComponent("Notes.pdf")
+    let bytes = Data("%PDF-1.7\nfirst\n%%EOF\n".utf8)
+    try bytes.write(to: url)
+    let plan = SendPlan([url], to: "Document", existing: [])
+    let item = try #require(plan.uploads.first)
+    let snapshot = try await item.reviewedBytes()
+    try Data("%PDF-1.7\nlater\n%%EOF\n".utf8).write(to: url)
+    #expect(snapshot == bytes)
+    await #expect(throws: PaperError.self) { try await item.reviewedBytes() }
+    let other = root.appendingPathComponent("Source.pdf")
+    try bytes.write(to: other)
+    try fm.removeItem(at: url)
+    try fm.createSymbolicLink(at: url, withDestinationURL: other)
+    await #expect(throws: PaperError.self) { try await item.reviewedBytes() }
+    try (bytes + Data("2 0 obj\nink".utf8)).write(to: other)
+    #expect(SendPlan([other], to: "Document", existing: []).uploads.isEmpty)
+}
