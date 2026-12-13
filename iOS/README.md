@@ -1,8 +1,18 @@
 # PaperDesk · iPhone 和 iPad
 
-在同一 Wi-Fi 下直连 Sony Digital Paper，浏览电子纸目录，经系统「文件」App 收发单份 PDF。移动版面向 iOS 和 iPadOS 17 及以上。Mac 参与开发签名和安装，日常传输不需要 Mac 在线。
+在同一 Wi-Fi 下直连 Sony Digital Paper，浏览电子纸目录，经系统「文件」App 收发单份 PDF。移动版面向 iOS 和 iPadOS 17 及以上。日常传输无需电脑在线。
 
-## 装到自己的手机
+## 直接安装 · Mac 或 Windows，无需本机 Xcode
+
+1. 到 [Releases](https://github.com/LucasZou2000/Digital-Paper-App-for-Apple-Silicon/releases) 下载 `PaperDesk-iOS-unsigned.ipa` 和 `SHA256SUMS.txt`。在 Mac 上可用 `shasum -a 256 PaperDesk-iOS-unsigned.ipa`，Windows 可用 `Get-FileHash .\PaperDesk-iOS-unsigned.ipa -Algorithm SHA256`，核对输出与校验文件一致。保留 IPA 原样。
+2. 从 [AltStore 官网](https://altstore.io/) 下载 AltServer，按它的 [Mac](https://faq.altstore.io/altstore-classic/how-to-install-altstore-macos) 或 [Windows](https://faq.altstore.io/altstore-classic/how-to-install-altstore-windows) 说明准备好电脑端程序。用数据线连接并解锁手机，确认信任这台电脑。
+3. 启动 AltServer。在 Mac 上按住 **Option ⌥** 点击菜单栏图标，在 Windows 上按住 **Shift** 点击托盘图标。选 **Sideload .ipa…**，选中手机和下载的 IPA。这个[直接安装入口](https://faq.altstore.io/release-notes/altserver)无需先在手机上安装 AltStore。
+4. 确认信任这个第三方工具后，在本机 AltServer 窗口中自行完成 Apple 账户登录和验证。不要向聊天、GitHub 或工作流提交账户密码、验证码、签名私钥或配对文件。遇到撤销其他开发证书的提示，请先核实对已有应用的影响。
+5. 按手机提示到「设置 → 通用 → VPN 与设备管理」信任自己的开发者身份。再按需到「设置 → 隐私与安全性 → [开发者模式](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device/)」开启并重启确认。打开 PaperDesk，允许访问本地网络。
+
+普通 Apple 账户的[免费描述文件有效期为 7 天](https://developer.apple.com/help/account/basics/about-your-developer-account/)。用 AltServer 直接安装时，保留 IPA，到期前用同一个 Apple 账户重复第 3、4 步即可续签。建议原位更新，卸载会丢失手机上的本地配对记录。安装是否成功还取决于第三方工具、账户和系统版本。
+
+## 可选 · 在本机用 Xcode 开发
 
 1. 在 Mac 上安装 [Xcode](https://apps.apple.com/app/xcode/id497799835)。首次打开时完成初始化并安装 iOS 平台支持。用自己的 Apple 账户登录 Xcode 的「设置 → Apple 账户」。无需把密码或验证码交给脚本。
 2. 用数据线连接并解锁 iPhone，确认信任。在「设置 → 隐私与安全性 → 开发者模式」按提示重启并确认。若入口尚未出现，先在 Xcode 选择手机并开始配对。[Apple 开发者模式说明](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device/)
@@ -20,7 +30,11 @@
 
 App 内没有预览、批量传输、目录同步、删除或后台常驻服务。传输期间请保持 App 在前台，尤其是大文件。文件按块处理，上传暂存一份请求体，下载暂存一份原始 PDF，需预留磁盘空间。文件选择器结束后会释放临时文件，异常退出遗留的副本在下次启动时清理。配对记录在应用容器内以 AES-GCM 加密，密钥与密文分开存放，配对目录排除在系统备份之外。不保存配对码。
 
-## 构建与检查
+## GitHub Actions 云端编译
+
+在 [PaperDesk 工作流](https://github.com/LucasZou2000/Digital-Paper-App-for-Apple-Silicon/actions/workflows/check.yml) 选择 **Run workflow**，或从自己的 fork 运行。成功后下载 `PaperDesk-iOS` 构建产物并解压外层 ZIP，里面是 IPA 和校验文件。工作流使用 GitHub 的 macOS 环境，运行 `Scripts/build-ios.sh`，检查 arm64、iPhoneOS 平台和解压后的应用内容。构建不读取任何 Apple 账户或证书，也不会自动创建 Release。
+
+## Xcode 本机构建与检查
 
 在仓库根目录运行以下命令。首次构建会通过 Swift Package Manager 获取固定版本的 BigInt。
 

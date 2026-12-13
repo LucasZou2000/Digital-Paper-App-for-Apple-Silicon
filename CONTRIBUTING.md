@@ -49,6 +49,8 @@ Scripts/integration.sh
 
 ### iOS 客户端
 
+GitHub Actions 的 `ios` 任务运行 `Scripts/build-ios.sh`，只上传未签名的 iPhoneOS IPA 和校验文件。Mac 任务独立验证并打包桌面应用。两个任务均无需 Apple 凭据。发布前从同一提交取回两份构建产物，复核校验和、架构和 Mac 严格签名，公开包不得包含开发描述文件、个人身份或配对信息。
+
 移动端工程直接引用共享的 Swift 源文件。变更配对、目录、文件流或传输代码时，同时运行 Mac 测试与移动版回环联调。准备好上文的 Python 依赖后，依次执行，避免两次联调占用同一端口。
 
 ```sh

@@ -9,7 +9,9 @@ Independent project, unaffiliated with Sony. The interface is in Simplified Chin
 
 ## iPhone 和 iPad
 
-打开 [iOS 工程](iOS/PaperDesk.xcodeproj) 可为自己的设备构建移动版。它通过 Wi-Fi 直连电子纸，支持配对、目录浏览、搜索、单份上传和下载，使用系统「文件」选择来源和保存位置。详见[安装、签名与续签](iOS/README.md)。下文介绍 Mac 版。
+在 [Releases](https://github.com/LucasZou2000/Digital-Paper-App-for-Apple-Silicon/releases) 下载 `PaperDesk-iOS-unsigned.ipa`，用自己的 Apple 账户在 Mac 或 Windows 上签名安装，无需在本机安装 Xcode。详见[安装、签名与续签](iOS/README.md)。也可直接打开 [iOS 工程](iOS/PaperDesk.xcodeproj) 开发。
+
+移动版通过 Wi-Fi 直连电子纸，支持配对、目录浏览、搜索、单份 PDF 上传和下载，使用系统「文件」选择来源和保存位置。下文介绍 Mac 版。
 
 ## 先看兼容性
 
