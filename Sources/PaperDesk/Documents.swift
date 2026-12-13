@@ -115,11 +115,20 @@ enum Wire {
         return result
     }
 
-    static func multipart(filename: String, pdf: Data, boundary: String) -> Data {
+    static func multipartHeader(filename: String, boundary: String) -> Data {
         var data = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(encode(filename))\"\r\n".utf8)
         data.append(Data("Content-Type: application/pdf\r\n\r\n".utf8))
+        return data
+    }
+
+    static func multipartEnd(_ boundary: String) -> Data {
+        Data("\r\n--\(boundary)--\r\n".utf8)
+    }
+
+    static func multipart(filename: String, pdf: Data, boundary: String) -> Data {
+        var data = multipartHeader(filename: filename, boundary: boundary)
         data.append(pdf)
-        data.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        data.append(multipartEnd(boundary))
         return data
     }
 
@@ -216,7 +225,7 @@ enum Wire {
         try validatePDF(header: data.prefix(1024), tail: data.suffix(4096))
     }
 
-    private static func validatePDF(header: Data, tail: Data) throws {
+    static func validatePDF(header: Data, tail: Data) throws {
         guard header.range(of: Data("%PDF-".utf8)) != nil,
               let end = tail.range(of: Data("%%EOF".utf8), options: .backwards),
               tail[end.upperBound...].allSatisfy({ [0, 9, 10, 12, 13, 32].contains($0) }) else {

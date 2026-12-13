@@ -62,17 +62,21 @@ struct ReaderFolder: Sendable {
     let id: String?
 }
 
+#if os(macOS)
 private extension FolderLink {
     var destination: ReaderFolder { ReaderFolder(path: remote, id: folderID) }
 }
+#endif
 
 actor Reader {
     private let http: Channel
     private let identity: PaperIdentity
     private var cookie: String?
     private var login: Task<Void, Error>?
+    #if os(macOS)
     private var pngOnly = false
     nonisolated let previews = PreviewCache()
+    #endif
 
     init(_ address: ReaderAddress, identity: PaperIdentity) {
         self.identity = identity
@@ -118,12 +122,13 @@ actor Reader {
     }
 
     @discardableResult
-    private func send(_ method: String, _ path: String, body: Data? = nil, type: String = "application/json",
+    private func send(_ method: String, _ path: String, body: Data? = nil, upload: URL? = nil, type: String = "application/json",
                       timeout: TimeInterval? = nil, pdf: PDFSink? = nil) async throws -> Reply {
         guard let cookie else { throw PaperError("请先连接电子纸。") }
         try Task.checkCancellation()
         do {
-            return try await http.call(method, path, cookie: cookie, body: body, type: type, timeout: timeout, pdf: pdf)
+            return try await http.call(method, path, cookie: cookie, body: body, upload: upload,
+                                       type: type, timeout: timeout, pdf: pdf)
         } catch let error as HTTPFailure where method == "GET" && error.status == 401 {
             // Retry only a read, exactly once. A write or delete may already have taken effect.
             try Task.checkCancellation()
@@ -166,6 +171,92 @@ actor Reader {
         return result
     }
 
+    /// Single-file transfers are deliberately independent of the desktop sync engine.
+    func exportPDF(_ entry: PaperEntry) async throws -> StagedPDF {
+        guard !entry.isFolder, PaperEntry.validID(entry.id) else { throw PaperError("请选择一份 PDF。") }
+        let current = try await lookup(entry.path)
+        guard current.id == entry.id, !current.isFolder else {
+            throw PaperError("电子纸上的文档已更换，请刷新后重试。")
+        }
+        let output = try StagedPDF(current.name)
+        let handle = try FileHandle(forWritingTo: output.url)
+        defer { try? handle.close() }
+        let stream = PDFStream(file: handle)
+        try await receive(current, into: stream)
+        _ = try stream.digest()
+        try handle.synchronize()
+        try Task.checkCancellation()
+        return output
+    }
+
+    private func receive(_ file: PaperEntry, into stream: PDFStream) async throws {
+        let sink = PDFSink(limit: nil) { try stream.append($0) }
+        try await send("GET", "/documents/\(file.id)/file", timeout: 90, pdf: sink)
+        try Task.checkCancellation()
+    }
+
+    func uploadSingle(_ item: SingleUpload) async throws -> PaperEntry {
+        let root = try await checkedRoot(item.folder)
+        try await requireMissing(item.path, name: item.name)
+        if item.folder.id != nil { _ = try await checkedRoot(item.folder) }
+        try item.checkBody()
+        let fields = ["file_name": item.name, "parent_folder_id": root.id, "document_source": ""]
+        try Task.checkCancellation()
+        return try await Self.finishWrite { [self] in
+            do {
+                let id = try await createDocument(fields, upload: item.body.url, boundary: item.boundary)
+                let saved = try await lookup(item.path)
+                guard saved.id == id, !saved.isFolder else { throw PaperError("设备返回的文档编号不符。") }
+                let check = PDFStream()
+                try await receive(saved, into: check)
+                guard check.count == item.bytes, try check.digest() == item.digest else {
+                    throw PaperError("回读内容与原文件不一致。")
+                }
+                return saved
+            } catch {
+                throw PaperError("无法确认上传结果，请先刷新目录检查「\(item.name)」。\n" + error.localizedDescription)
+            }
+        }
+    }
+
+    private func checkedRoot(_ folder: ReaderFolder) async throws -> PaperEntry {
+        let root = try await lookup(folder.path)
+        guard root.isFolder, folder.path == "Document" || root.id == folder.id else {
+            throw PaperError("电子纸目标目录已被替换，已停止写入。请重新选择目录。")
+        }
+        return root
+    }
+
+    private func requireMissing(_ path: String, name: String) async throws {
+        do {
+            _ = try await lookup(path)
+            throw PaperError("电子纸已有「\(name)」，未覆盖。请更名后重试。")
+        } catch let failure as HTTPFailure where failure.status == 404 {
+            // A confirmed missing path is the only reason to create a document.
+        }
+    }
+
+    // Honour cancellation before a mutation. Once it starts, let this file
+    // finish, including verification, even if the user stops the rest of the batch.
+    static func finishWrite<T: Sendable>(_ work: @escaping @Sendable () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        return try await Task { try await work() }.value
+    }
+
+    private func createDocument(_ fields: [String: String], body: Data? = nil, upload: URL? = nil,
+                                boundary: String) async throws -> String {
+        struct Created: Decodable { let document_id: String }
+        let record = try await send("POST", "/documents2", body: JSONEncoder().encode(fields))
+        let id = try record.decoded(Created.self).document_id
+        guard PaperEntry.validID(id) else { throw PaperError("设备未返回有效的新文件编号。") }
+        try await send("PUT", "/documents/\(id)/file", body: body, upload: upload,
+                       type: "multipart/form-data; boundary=\(boundary)", timeout: 90)
+        return id
+    }
+}
+
+#if os(macOS)
+extension Reader {
     func preview(_ file: PaperEntry) async throws -> Data {
         guard !file.isFolder, PaperEntry.validID(file.id) else { throw PaperError("请选择 PDF 文件。") }
         return try await previews.load(file) { sink in
@@ -294,14 +385,6 @@ actor Reader {
         _ = try await create(pdf, to: path, source: nil, destination: destination)
     }
 
-    private func checkedRoot(_ folder: ReaderFolder) async throws -> PaperEntry {
-        let root = try await lookup(folder.path)
-        guard root.isFolder, folder.path == "Document" || root.id == folder.id else {
-            throw PaperError("电子纸目标目录已被替换，已停止写入。请重新选择目录。")
-        }
-        return root
-    }
-
     func createLinked(_ pdf: Data, to path: String, source: LinkedSource) async throws -> PaperEntry {
         let id = try await create(pdf, to: path, source: source)
         return try await Task { try await verifyWrite(pdf, path: path, expectedID: id) }.value
@@ -327,12 +410,7 @@ actor Reader {
             if parent != root.path, root.path != "Document" { _ = try await checkedRoot(root) }
         }
         let folder = try await ensureFolder(parent, under: root)
-        do {
-            _ = try await lookup(path)
-            throw PaperError("电子纸已有「\(name)」，未覆盖。请更名后重试。")
-        } catch let failure as HTTPFailure where failure.status == 404 {
-            // A confirmed missing path is the only reason to create a document.
-        }
+        try await requireMissing(path, name: name)
         let boundary = "PaperDesk-\(UUID().uuidString)"
         let data = Wire.multipart(filename: name, pdf: pdf, boundary: boundary)
         let fields = ["file_name": name, "parent_folder_id": folder.id, "document_source": ""]
@@ -341,23 +419,6 @@ actor Reader {
         return try await Self.finishWrite { [self] in
             try await createDocument(fields, body: data, boundary: boundary)
         }
-    }
-
-    // Honour cancellation before a mutation. Once it starts, let this file
-    // finish, including verification, even if the user stops the rest of the batch.
-    static func finishWrite<T: Sendable>(_ work: @escaping @Sendable () async throws -> T) async throws -> T {
-        try Task.checkCancellation()
-        return try await Task { try await work() }.value
-    }
-
-    private func createDocument(_ fields: [String: String], body: Data, boundary: String) async throws -> String {
-        struct Created: Decodable { let document_id: String }
-        let record = try await send("POST", "/documents2", body: JSONEncoder().encode(fields))
-        let id = try record.decoded(Created.self).document_id
-        guard PaperEntry.validID(id) else { throw PaperError("设备未返回有效的新文件编号。") }
-        try await send("PUT", "/documents/\(id)/file", body: body,
-                       type: "multipart/form-data; boundary=\(boundary)", timeout: 90)
-        return id
     }
 
     func verifyWrite(_ bytes: Data, path: String, expectedID: String? = nil) async throws -> PaperEntry {
@@ -390,3 +451,4 @@ actor Reader {
         }
     }
 }
+#endif

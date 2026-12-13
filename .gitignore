@@ -7,6 +7,11 @@ xcuserdata/
 dist/
 *.pem
 *.p12
+*.mobileprovision
+*.ipa
+*.xcarchive/
+iOS/Signing.local.xcconfig
+*.p8
 *.key
 .env
 .venv/

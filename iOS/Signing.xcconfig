@@ -1,0 +1,5 @@
+// A Personal Team can run this app with no extra capabilities.
+// Set your team in Xcode or in the ignored Signing.local.xcconfig.
+CODE_SIGN_STYLE = Automatic
+PRODUCT_BUNDLE_IDENTIFIER = io.github.LucasZou2000.PaperDesk.mobile
+#include? "Signing.local.xcconfig"

@@ -1,11 +1,15 @@
 # PaperDesk
 
-**在 Mac 上管理 Sony Digital Paper 的 PDF、手写批注和会议画面。**
+**在 Mac 上管理 Sony Digital Paper 的 PDF、手写批注和会议画面。在 iPhone 和 iPad 上通过「文件」收发单份 PDF。**
 
 Native SwiftUI and PDFKit companion for Sony DPT-RP1 / DPT-CP1 on Apple silicon.
 Independent project, unaffiliated with Sony. The interface is in Simplified Chinese.
 
 [下载预览版](https://github.com/LucasZou2000/Digital-Paper-App-for-Apple-Silicon/releases) · [构建与贡献](CONTRIBUTING.md) · [参考项目和许可](THIRD_PARTY_NOTICES.md)
+
+## iPhone 和 iPad
+
+打开 [iOS 工程](iOS/PaperDesk.xcodeproj) 可为自己的设备构建移动版。它通过 Wi-Fi 直连电子纸，支持配对、目录浏览、搜索、单份上传和下载，使用系统「文件」选择来源和保存位置。详见[安装、签名与续签](iOS/README.md)。下文介绍 Mac 版。
 
 ## 先看兼容性
 

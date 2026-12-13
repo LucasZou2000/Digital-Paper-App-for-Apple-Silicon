@@ -78,6 +78,12 @@ private final class DeviceTrust: NSObject, URLSessionTaskDelegate, Sendable {
     }
 }
 
+struct PDFSink: Sendable {
+    static let tooLarge = PaperError("文件超过 300 MB，无法预览。仍可传输或保存副本。")
+    let limit: Int? // nil for explicit transfers, never charged to the preview cache
+    let append: @Sendable (Data) throws -> Void
+}
+
 /// Receive bounded chunks on URLSession's serial delegate queue. Returning a
 /// stream of chunks to an async consumer would allow an unbounded write backlog.
 private final class PDFReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
@@ -102,7 +108,7 @@ private final class PDFReceiver: NSObject, URLSessionDataDelegate, @unchecked Se
                 failure = PaperError("电子纸只返回了部分文件，请重试。")
             } else if let limit = sink.limit, http.expectedContentLength > Int64(limit)
                         || (http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) ?? 0) > Int64(limit) {
-                failure = PreviewPolicy.tooLarge
+                failure = PDFSink.tooLarge
             }
         } else { failure = PaperError("设备响应无效。") }
         completionHandler(failure == nil ? .allow : .cancel)
@@ -152,7 +158,7 @@ final class Channel: Sendable {
     deinit { session.invalidateAndCancel() }
 
     @discardableResult
-    func call(_ method: String, _ path: String, cookie: String? = nil, body: Data? = nil,
+    func call(_ method: String, _ path: String, cookie: String? = nil, body: Data? = nil, upload: URL? = nil,
               type: String = "application/json", timeout: TimeInterval? = nil, pdf: PDFSink? = nil) async throws -> Reply {
         guard path.hasPrefix("/"), let url = URL(string: endpoint + path) else {
             throw PaperError("设备地址格式不正确。")
@@ -161,12 +167,19 @@ final class Channel: Sendable {
         request.httpMethod = method
         if let timeout { request.timeoutInterval = timeout }
         if let cookie { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
-        if let body {
+        if let upload {
+            guard method == "PUT", upload.isFileURL, body == nil, pdf == nil else {
+                throw PaperError("上传请求无效。")
+            }
+            request.setValue(type, forHTTPHeaderField: "Content-Type")
+        } else if let body {
             request.setValue(type, forHTTPHeaderField: "Content-Type")
             request.httpBody = body
         }
         if let pdf { return try await PDFReceiver.receive(request, in: session, sink: pdf) }
-        let (data, response) = try await session.data(for: request)
+        let (data, response): (Data, URLResponse)
+        if let upload { (data, response) = try await session.upload(for: request, fromFile: upload) }
+        else { (data, response) = try await session.data(for: request) }
         guard let http = response as? HTTPURLResponse else { throw PaperError("设备响应无效。") }
         guard (200..<300).contains(http.statusCode) else { throw HTTPFailure(status: http.statusCode) }
         return Reply(data: data, http: http)

@@ -3,7 +3,7 @@ import CryptoKit
 import Darwin
 
 /// No Keychain access, including migration. This protects a copied record, not
-/// an attacker with read access to both files under the current macOS account.
+/// an attacker with read access to both local files.
 struct IdentityStore: Sendable {
     static var live: IdentityStore {
         get throws {
@@ -31,6 +31,14 @@ struct IdentityStore: Sendable {
     private func urls(_ serial: String, create: Bool) throws -> (key: URL, record: URL) {
         guard !serial.isEmpty else { throw invalid }
         try directory(root, create: create)
+        #if os(iOS)
+        if create {
+            var folder = root
+            var attributes = URLResourceValues()
+            attributes.isExcludedFromBackup = true
+            try folder.setResourceValues(attributes)
+        }
+        #endif
         try directory(keys, create: create)
         try directory(records, create: create)
         let name = Wire.digest(Data(serial.utf8))
@@ -60,6 +68,9 @@ struct IdentityStore: Sendable {
         guard fd >= 0 else { throw invalid }
         defer { unlink(temp.path) }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: temp.path)
+        #endif
         try file.write(contentsOf: data)
         try file.synchronize()
         try file.close()

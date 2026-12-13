@@ -4,7 +4,7 @@ import Darwin
 enum PreviewPolicy {
     // Match Finder's decimal MB. Sync and explicit saves have no preview quota.
     static let limit = 300_000_000
-    static let tooLarge = PaperError("文件超过 300 MB，无法预览。仍可传输或保存副本。")
+    static let tooLarge = PDFSink.tooLarge
 
     static func allows(_ size: Int64?) -> Bool { (size ?? 0) <= Int64(limit) }
 
@@ -49,11 +49,6 @@ final class PDFSpool: @unchecked Sendable {
         try Wire.validatePDF(bytes)
         return bytes
     }
-}
-
-struct PDFSink: Sendable {
-    let limit: Int? // nil for explicit transfers, never charged to the preview cache
-    let append: @Sendable (Data) throws -> Void
 }
 
 /// One library, one active preview request. The lock serializes URLSession
