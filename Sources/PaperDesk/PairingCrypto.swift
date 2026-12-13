@@ -18,7 +18,7 @@ enum PairingError: LocalizedError {
     }
 }
 
-/// Only the credentials issued for this installation. Persist these together in Keychain.
+/// Only the credentials issued for this installation.
 struct PaperIdentity: Codable, Sendable {
     let clientID: String
     let privateKey: Data  // PKCS#1 DER

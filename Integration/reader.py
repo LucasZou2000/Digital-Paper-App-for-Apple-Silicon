@@ -299,7 +299,7 @@ class Fixture(BaseHTTPRequestHandler):
                 dict(message="Fixture rejected request"), e.args[0] if isinstance(e, Problem) else 403
             )
 
-    do_PUT = do_GET = do_POST = handle_request
+    do_PUT = do_GET = do_POST = do_DELETE = handle_request
 
     def pair(self, path, data):
         global pending
@@ -371,6 +371,18 @@ class Fixture(BaseHTTPRequestHandler):
                 check(parent in entries, 404)
                 sub = [item for item in entries.values() if item["parent_folder_id"] == parent]
                 return self.reply(dict(entry_list=sub, count=len(sub)))
+        if cmd == "DELETE" and path.startswith(("/folders/", "/documents/")):
+            _, kind, key = path.split("/")
+            check(key in entries, 404)
+            check(key not in {"root", "notes", "pdf"}, 403)
+            target = entries[key]
+            check(target["entry_type"] == ("folder" if kind == "folders" else "document"), 409)
+            prefix = target["entry_path"] + "/"
+            for child, item in list(entries.items()):
+                if child == key or item["entry_path"].startswith(prefix):
+                    entries.pop(child)
+                    files.pop(child, None)
+            return self.reply()
         if cmd == "POST" and path in ("/folders2", "/documents2"):
             folder = path == "/folders2"
             name = body["folder_name" if folder else "file_name"]
@@ -411,7 +423,8 @@ class Fixture(BaseHTTPRequestHandler):
                 check(key in files, 404)
                 return self.reply(files[key], fmt="application/pdf")
             if cmd == "PUT":
-                check(key not in files, 409)
+                # Only documents created by the test client support in-place updates.
+                check(key != "pdf", 409)
                 msg = BytesParser(policy=default).parsebytes(
                     b"Content-Type: " + self.headers["Content-Type"].encode() + b"\r\n\r\n" + raw
                 )

@@ -7,7 +7,7 @@ import PDFKit
 @Test(.enabled(if: ProcessInfo.processInfo.environment["PAPERDESK_TEST_PDF"] != nil))
 @MainActor func renderLibrary() async throws {
     let env = ProcessInfo.processInfo.environment
-    let file = URL(fileURLWithPath: try #require(env["PAPERDESK_TEST_PDF"]))
+    let file = URL(fileURLWithPath: try #require(env["PAPERDESK_TEST_PDF"])).standardizedFileURL
     let parent = file.deletingLastPathComponent()
     let doc = try #require(PDFDocument(url: file))
     try #require(doc.pageCount > 0)

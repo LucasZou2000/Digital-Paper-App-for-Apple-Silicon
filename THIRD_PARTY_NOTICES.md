@@ -4,7 +4,7 @@ PaperDesk is an independent implementation. It contains no Sony application code
 
 ## DPT protocol
 
-[janten/dpt-rp1-py](https://github.com/janten/dpt-rp1-py/tree/9619cd0c5151ca791ec98f8049c7afe9ef70bfa3), MIT. The public implementation and tests informed service discovery, registration transcripts (including the Java sign byte), authentication, folder traversal, multipart transfers, opening a document and fetching screenshots. PaperDesk implements these in Swift. No Python runtime is shipped. We retain the upstream notice below for the protocol adaptations.
+[janten/dpt-rp1-py](https://github.com/janten/dpt-rp1-py/tree/9619cd0c5151ca791ec98f8049c7afe9ef70bfa3), MIT. The public implementation and tests informed service discovery, registration transcripts (including the Java sign byte), authentication, folder traversal, multipart transfers, [document and folder deletion](https://github.com/janten/dpt-rp1-py/blob/9619cd0c5151ca791ec98f8049c7afe9ef70bfa3/dptrp1/dptrp1.py#L465-L477), opening a document and fetching screenshots. PaperDesk implements these in Swift. No Python runtime is shipped. We retain the upstream notice below for the protocol adaptations.
 
 The group 14 parameters come from [RFC 3526 §3](https://www.rfc-editor.org/rfc/rfc3526#section-3). The Python project's separate pyDH implementation is not included.
 

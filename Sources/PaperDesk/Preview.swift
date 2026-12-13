@@ -68,17 +68,13 @@ struct Preview: View {
                 Text(entry.name).lineLimit(1).truncationMode(.middle).font(.headline).help(entry.path)
                 Spacer()
                 if ready && loading { ProgressView().controlSize(.small) }
-                if let device {
+                if device != nil {
                     Button {
-                        let number = pages.index
-                        desk.run("在电子纸上打开") {
-                            try await device.open(entry, page: number)
-                            desk.notice = "已在电子纸上打开第 \(number) 页"
-                        }
+                        desk.openOnReader(entry, page: pages.index)
                     } label: { Label("在电子纸打开", systemImage: "ipad") }.disabled(!ready || desk.busy)
-                    Button { desk.save(entry) } label: {
-                        Label("保存副本", systemImage: "square.and.arrow.down")
-                    }.disabled(desk.busy || loading).help("从电子纸取回最新保存的 PDF，保留笔迹")
+                    Button { desk.sheet = .download(entry) } label: {
+                        Label("下载…", systemImage: "square.and.arrow.down")
+                    }.disabled(desk.busy || loading).help("原样取回最新 PDF，保留文件中已有的独立笔迹批注")
                 } else {
                     Button {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])
@@ -86,7 +82,7 @@ struct Preview: View {
                     if desk.connected {
                         Button {
                             desk.accept([URL(fileURLWithPath: entry.path)], send: true)
-                        } label: { Label("发送到电子纸", systemImage: "arrow.up.doc") }.disabled(desk.busy)
+                        } label: { Label("传送到电子纸", systemImage: "arrow.right") }.disabled(desk.busy)
                     }
                 }
             }

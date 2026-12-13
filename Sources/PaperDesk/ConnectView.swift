@@ -1,50 +1,5 @@
 import SwiftUI
 
-// Resolve only devices advertised as Digital Paper. No subnet probing.
-final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, NetServiceDelegate {
-    @Published var hosts: [String: String] = [:]
-    private let browser = NetServiceBrowser()
-    private var pending: [NetService] = []
-
-    func start() {
-        browser.delegate = self
-        browser.searchForServices(ofType: "_digitalpaper._tcp.", inDomain: "local.")
-    }
-
-    func stop() {
-        browser.stop()
-        pending.forEach { $0.stop() }
-        pending.removeAll()
-    }
-
-    func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
-        pending.append(service)
-        service.delegate = self
-        service.resolve(withTimeout: 5)
-    }
-
-    func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
-        hosts[service.name] = nil
-        pending.removeAll { $0 == service }
-    }
-
-    func netServiceDidResolveAddress(_ service: NetService) {
-        for data in service.addresses ?? [] {
-            var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            let ok = data.withUnsafeBytes { bytes -> Bool in
-                guard let addr = bytes.bindMemory(to: sockaddr.self).baseAddress else { return false }
-                return getnameinfo(addr, socklen_t(data.count), &buffer, socklen_t(buffer.count),
-                                   nil, 0, NI_NUMERICHOST) == 0
-            }
-            if ok {
-                let host = String(cString: buffer)
-                if hosts[service.name] == nil || !host.contains(":") { hosts[service.name] = host }
-            }
-        }
-        if hosts[service.name] == nil, let name = service.hostName { hosts[service.name] = name }
-    }
-}
-
 struct ConnectView: View {
     @EnvironmentObject private var desk: Desk
     @Environment(\.dismiss) private var dismiss
@@ -68,8 +23,14 @@ struct ConnectView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 SecureField("电子纸显示的配对码", text: $pin).focused($pinFocused)
                     .textFieldStyle(.roundedBorder).controlSize(.large).disabled(working)
-                Toggle("将配对密钥存入本机钥匙串，下次直接连接", isOn: $remember)
+                Toggle("在本机加密保存配对记录，供以后连接使用", isOn: $remember)
                     .disabled(working)
+                if remember && desk.autoConnectEnabled {
+                    Text("下次启动会自动连接，离线时每 5 分钟重试。可在「电子纸」菜单关闭。")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Text("密钥与记录分开保存在当前用户目录，不读取钥匙串。同一账户下能读取两者的程序仍可解密。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("解锁电子纸，接入同一 Wi-Fi 或使用可传数据的 USB 线。可选择发现的设备，或输入电子纸的 IP 地址。")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -86,7 +47,7 @@ struct ConnectView: View {
                 }
                 TextField("IP 地址或 .local 主机名", text: $host)
                     .textFieldStyle(.roundedBorder).controlSize(.large).disabled(working)
-                Text("首次连接会在设备上请求配对码。USB 连接需设备提供可用的网络接口。")
+                Text("首次使用本地加密存储需在电子纸上重新配对一次。不会读取旧钥匙串。")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if let message {
@@ -122,18 +83,18 @@ struct ConnectView: View {
             do {
                 let address = try ReaderAddress(host)
                 let identity: PaperIdentity
+                let isNew = pairing != nil
                 if let registration = pairing {
                     let code = pin.trimmingCharacters(in: .whitespacesAndNewlines)
                     pin = ""
                     pairing = nil
                     identity = try await registration.complete(pin: code)
                     try Task.checkCancellation()
-                    if remember { try IdentityStore.save(identity, for: serial) }
                 } else {
                     let registration = Registration(address)
                     serial = try await registration.serialNumber()
                     try Task.checkCancellation()
-                    if !force, let stored = try IdentityStore.read(serial) {
+                    if !force, let stored = try IdentityStore.live.read(serial) {
                         identity = stored
                     } else {
                         try await registration.begin()
@@ -144,12 +105,10 @@ struct ConnectView: View {
                     }
                 }
                 let reader = Reader(address, identity: identity)
-                try await reader.authenticate()
+                let items = try await reader.initialEntries()
                 try Task.checkCancellation()
-                let items = try await reader.entries()
-                try Task.checkCancellation()
-                if remember { lastHost = host }
-                desk.attach(reader, serial: serial, entries: items)
+                if remember && isNew { try IdentityStore.live.save(identity, for: serial) }
+                desk.attach(reader, serial: serial, entries: items, savedHost: remember ? host : nil)
             } catch {
                 if !Task.isCancelled { message = error.localizedDescription }
             }

@@ -78,17 +78,27 @@ private final class DeviceTrust: NSObject, URLSessionTaskDelegate, Sendable {
     }
 }
 
+struct PDFSink: Sendable {
+    static let tooLarge = PaperError("文件超过 300 MB，无法预览。仍可传输或保存副本。")
+    let limit: Int? // nil for explicit transfers, never charged to the preview cache
+    let append: @Sendable (Data) throws -> Void
+}
+
 /// Receive bounded chunks on URLSession's serial delegate queue. Returning a
 /// stream of chunks to an async consumer would allow an unbounded write backlog.
-private final class PreviewReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let sink: PreviewSink
+private final class PDFReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let sink: PDFSink
     private let done: AsyncThrowingStream<HTTPURLResponse, Error>.Continuation
     private var failure: Error?
 
-    init(_ sink: PreviewSink, done: AsyncThrowingStream<HTTPURLResponse, Error>.Continuation) {
+    init(_ sink: PDFSink, done: AsyncThrowingStream<HTTPURLResponse, Error>.Continuation) {
         self.sink = sink
         self.done = done
     }
+
+    // An individual task delegate must enforce the session's redirect policy too.
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? { nil }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
@@ -96,9 +106,9 @@ private final class PreviewReceiver: NSObject, URLSessionDataDelegate, @unchecke
             if http.statusCode != 200 { failure = HTTPFailure(status: http.statusCode) }
             else if http.value(forHTTPHeaderField: "Content-Range") != nil {
                 failure = PaperError("电子纸只返回了部分文件，请重试。")
-            } else if http.expectedContentLength > Int64(sink.limit)
-                        || (http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) ?? 0) > Int64(sink.limit) {
-                failure = PreviewPolicy.tooLarge
+            } else if let limit = sink.limit, http.expectedContentLength > Int64(limit)
+                        || (http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) ?? 0) > Int64(limit) {
+                failure = PDFSink.tooLarge
             }
         } else { failure = PaperError("设备响应无效。") }
         completionHandler(failure == nil ? .allow : .cancel)
@@ -115,13 +125,13 @@ private final class PreviewReceiver: NSObject, URLSessionDataDelegate, @unchecke
         else if let http = task.response as? HTTPURLResponse {
             done.yield(http)
             done.finish()
-        } else { done.finish(throwing: PaperError("设备没有返回预览。")) }
+        } else { done.finish(throwing: PaperError("设备没有返回 PDF。")) }
     }
 
-    static func receive(_ request: URLRequest, in session: URLSession, sink: PreviewSink) async throws -> Reply {
+    static func receive(_ request: URLRequest, in session: URLSession, sink: PDFSink) async throws -> Reply {
         let (responses, done) = AsyncThrowingStream<HTTPURLResponse, Error>.makeStream()
         let task = session.dataTask(with: request)
-        task.delegate = PreviewReceiver(sink, done: done)
+        task.delegate = PDFReceiver(sink, done: done)
         task.resume()
         defer { task.cancel() }
         for try await http in responses { return Reply(data: Data(), http: http) }
@@ -148,8 +158,8 @@ final class Channel: Sendable {
     deinit { session.invalidateAndCancel() }
 
     @discardableResult
-    func call(_ method: String, _ path: String, cookie: String? = nil, body: Data? = nil,
-              type: String = "application/json", timeout: TimeInterval? = nil, preview: PreviewSink? = nil) async throws -> Reply {
+    func call(_ method: String, _ path: String, cookie: String? = nil, body: Data? = nil, upload: URL? = nil,
+              type: String = "application/json", timeout: TimeInterval? = nil, pdf: PDFSink? = nil) async throws -> Reply {
         guard path.hasPrefix("/"), let url = URL(string: endpoint + path) else {
             throw PaperError("设备地址格式不正确。")
         }
@@ -157,45 +167,21 @@ final class Channel: Sendable {
         request.httpMethod = method
         if let timeout { request.timeoutInterval = timeout }
         if let cookie { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
-        if let body {
+        if let upload {
+            guard method == "PUT", upload.isFileURL, body == nil, pdf == nil else {
+                throw PaperError("上传请求无效。")
+            }
+            request.setValue(type, forHTTPHeaderField: "Content-Type")
+        } else if let body {
             request.setValue(type, forHTTPHeaderField: "Content-Type")
             request.httpBody = body
         }
-        if let preview { return try await PreviewReceiver.receive(request, in: session, sink: preview) }
-        let (data, response) = try await session.data(for: request)
+        if let pdf { return try await PDFReceiver.receive(request, in: session, sink: pdf) }
+        let (data, response): (Data, URLResponse)
+        if let upload { (data, response) = try await session.upload(for: request, fromFile: upload) }
+        else { (data, response) = try await session.data(for: request) }
         guard let http = response as? HTTPURLResponse else { throw PaperError("设备响应无效。") }
         guard (200..<300).contains(http.statusCode) else { throw HTTPFailure(status: http.statusCode) }
         return Reply(data: data, http: http)
-    }
-}
-
-enum IdentityStore {
-    private static func query(_ serial: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "io.github.LucasZou2000.PaperDesk.device",
-         kSecAttrAccount as String: serial]
-    }
-
-    static func read(_ serial: String) throws -> PaperIdentity? {
-        var request = query(serial)
-        request[kSecReturnData as String] = true
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(request as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else {
-            throw PaperError("无法读取钥匙串（\(status)），请允许 PaperDesk 访问配对记录。")
-        }
-        return try JSONDecoder().decode(PaperIdentity.self, from: data)
-    }
-
-    static func save(_ identity: PaperIdentity, for serial: String) throws {
-        let match = query(serial)
-        let values: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(identity),
-                                      kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
-        var status = SecItemAdd(match.merging(values) { _, v in v } as CFDictionary, nil)
-        if status == errSecDuplicateItem {
-            status = SecItemUpdate(match as CFDictionary, values as CFDictionary)
-        }
-        guard status == errSecSuccess else { throw PaperError("设备已配对，但钥匙串保存失败（\(status)）。") }
     }
 }

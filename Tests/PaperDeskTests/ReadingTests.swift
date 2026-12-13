@@ -120,5 +120,6 @@ import Testing
     let pages = try await MarkedPage.collect(document)
     #expect(pages.map(\.id) == [1])
     #expect(pages.first?.count == 2)
+    #expect(pages.first?.inkCount == 1)
     #expect(pages.first?.excerpt == note.contents)
 }

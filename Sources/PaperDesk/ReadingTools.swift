@@ -111,6 +111,7 @@ struct FindBar: View {
 struct MarkedPage: Identifiable {
     let id: Int
     let count: Int
+    let inkCount: Int
     let excerpt: String
 
     static func notes(on page: PDFPage) -> [PDFAnnotation] {
@@ -130,6 +131,7 @@ struct MarkedPage: Identifiable {
             guard !marks.isEmpty else { continue }
             let excerpt = marks.compactMap(\.contents).first { !$0.isEmpty }
             result.append(MarkedPage(id: index, count: marks.count,
+                                     inkCount: marks.filter { $0.type == "Ink" }.count,
                                      excerpt: String((excerpt ?? "标记或笔迹").prefix(100))))
         }
         return result
@@ -143,7 +145,15 @@ struct MarkedPages: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            Label("批注页", systemImage: "pencil.tip").font(.headline)
+            HStack {
+                Label("批注页", systemImage: "pencil.tip").font(.headline)
+                if let rows {
+                    Spacer()
+                    let ink = rows.reduce(0) { $0 + $1.inkCount }
+                    Text("独立笔迹批注 \(ink) 条").font(.callout).foregroundStyle(.secondary)
+                        .help("按 PDF 的 Ink 批注计数，一条批注可能包含多笔。已合入页面的笔迹无法单独计数。")
+                }
+            }
             if let rows {
                 if rows.isEmpty {
                     Text("没有找到 PDF 批注。若刚写完，请先在电子纸上保存，再按 ⌘R 刷新。")
@@ -157,7 +167,8 @@ struct MarkedPages: View {
                                 Text("第 \(row.id + 1) 页").fontWeight(.medium)
                                 Text(row.excerpt).lineLimit(1).foregroundStyle(.secondary)
                                 Spacer()
-                                Text("\(row.count) 条").font(.caption).foregroundStyle(.secondary)
+                                Text(row.inkCount > 0 ? "\(row.count) 条 · 笔迹 \(row.inkCount)" : "\(row.count) 条")
+                                    .font(.caption).foregroundStyle(.secondary).fixedSize()
                             }.padding(.vertical, 4).contentShape(Rectangle())
                         }.buttonStyle(.plain)
                     }.listStyle(.plain)

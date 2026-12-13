@@ -4,7 +4,7 @@ import Darwin
 enum PreviewPolicy {
     // Match Finder's decimal MB. Sync and explicit saves have no preview quota.
     static let limit = 300_000_000
-    static let tooLarge = PaperError("文件超过 300 MB，无法预览。仍可传输或保存副本。")
+    static let tooLarge = PDFSink.tooLarge
 
     static func allows(_ size: Int64?) -> Bool { (size ?? 0) <= Int64(limit) }
 
@@ -21,12 +21,14 @@ enum PreviewPolicy {
 
 /// tmpfile unlinks its directory entry before returning. The descriptor is
 /// needed only while writing. PDFKit can read the finished mapping on demand.
-private final class PreviewFile {
+/// URLSession appends on one serial queue. A transfer only calls finish
+/// after that task completes. PreviewCache also guards access with its lock.
+final class PDFSpool: @unchecked Sendable {
     private let stream: UnsafeMutablePointer<FILE>
     private(set) var count = 0
 
     init() throws {
-        guard let stream = tmpfile() else { throw PaperError("无法创建预览临时文件。") }
+        guard let stream = tmpfile() else { throw PaperError("无法创建 PDF 临时文件。") }
         self.stream = stream
     }
 
@@ -35,23 +37,18 @@ private final class PreviewFile {
     func append(_ chunk: Data) throws {
         guard !chunk.isEmpty else { return }
         let written = chunk.withUnsafeBytes { fwrite($0.baseAddress, 1, $0.count, stream) }
-        guard written == chunk.count else { throw PaperError("无法写入预览，请检查 Mac 剩余空间。") }
+        guard written == chunk.count else { throw PaperError("无法暂存 PDF，请检查 Mac 剩余空间。") }
         count += written
     }
 
     func finish() throws -> Data {
         guard count > 0, fflush(stream) == 0,
               let base = mmap(nil, count, PROT_READ, MAP_PRIVATE, fileno(stream), 0),
-              base != MAP_FAILED else { throw PaperError("无法读取预览临时文件。") }
+              base != MAP_FAILED else { throw PaperError("无法读取 PDF 临时文件。") }
         let bytes = Data(bytesNoCopy: base, count: count, deallocator: .unmap)
         try Wire.validatePDF(bytes)
         return bytes
     }
-}
-
-struct PreviewSink: Sendable {
-    let limit: Int
-    let append: @Sendable (Data) throws -> Void
 }
 
 /// One library, one active preview request. The lock serializes URLSession
@@ -65,7 +62,7 @@ final class PreviewCache: @unchecked Sendable {
     private let limit: Int
     private var recent: [Item] = [] // least recently used first
     private var stored = 0
-    private var incoming: (id: UUID, file: PreviewFile, cacheID: String?)?
+    private var incoming: (id: UUID, file: PDFSpool, cacheID: String?)?
 
     init(limit: Int = PreviewPolicy.limit) {
         self.limit = min(PreviewPolicy.limit, max(0, limit))
@@ -92,7 +89,7 @@ final class PreviewCache: @unchecked Sendable {
         }
     }
 
-    func load(_ entry: PaperEntry, fetch: (PreviewSink) async throws -> Void) async throws -> Data {
+    func load(_ entry: PaperEntry, fetch: (PDFSink) async throws -> Void) async throws -> Data {
         guard (entry.size ?? 0) <= Int64(limit) else { throw PreviewPolicy.tooLarge }
         let stamped = entry.modified?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         let ticket = UUID()
@@ -107,12 +104,12 @@ final class PreviewCache: @unchecked Sendable {
                 }
                 stored -= item.bytes.count
             }
-            incoming = (ticket, try PreviewFile(), stamped ? entry.id : nil)
+            incoming = (ticket, try PDFSpool(), stamped ? entry.id : nil)
             return nil
         }) { return hit }
 
         defer { lock.withLock { if incoming?.id == ticket { incoming = nil } } }
-        let sink = PreviewSink(limit: limit) { [self] data in
+        let sink = PDFSink(limit: limit) { [self] data in
             try lock.withLock {
                 guard let file = incoming?.file, incoming?.id == ticket else { throw CancellationError() }
                 guard data.count <= limit - file.count else { throw PreviewPolicy.tooLarge }

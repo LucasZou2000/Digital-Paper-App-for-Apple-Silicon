@@ -6,9 +6,9 @@ func ink(_ hex: Int) -> NSColor {
             blue: CGFloat(hex & 255) / 255, alpha: 1)
 }
 
-func draw() {
-    let tile = NSBezierPath(roundedRect: CGRect(x: 100, y: 100, width: 824, height: 824),
-                            xRadius: 190, yRadius: 190)
+func draw(mobile: Bool = false) {
+    let tile = mobile ? NSBezierPath(rect: CGRect(x: 0, y: 0, width: 1024, height: 1024))
+        : NSBezierPath(roundedRect: CGRect(x: 100, y: 100, width: 824, height: 824), xRadius: 190, yRadius: 190)
     NSGradient(starting: ink(0x103C49), ending: ink(0x1A9B89))!.draw(in: tile, angle: 60)
     NSGraphicsContext.saveGraphicsState()
     var transform = AffineTransform()
@@ -45,6 +45,21 @@ func draw() {
     stroke([(580,365),(805,647)], 62, 0xFFAF51)
     stroke([(556,331),(583,367)], 30, 0x133F44)
     stroke([(740,613),(786,577)], 18, 0x133F44)
+}
+
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--ios" {
+    let context = CGContext(data: nil, width: 1024, height: 1024, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+    context.translateBy(x: -77, y: -77)
+    context.scaleBy(x: 1.15, y: 1.15)
+    draw(mobile: true)
+    let output = URL(fileURLWithPath: CommandLine.arguments[2])
+    let writer = CGImageDestinationCreateWithURL(output as CFURL, "public.png" as CFString, 1, nil)!
+    CGImageDestinationAddImage(writer, context.makeImage()!, nil)
+    guard CGImageDestinationFinalize(writer) else { fatalError("Cannot save iOS icon") }
+    exit(0)
 }
 
 let folder = URL(fileURLWithPath: CommandLine.arguments[1])
