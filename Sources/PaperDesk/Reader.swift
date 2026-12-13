@@ -88,17 +88,17 @@ actor Reader {
 
     @discardableResult
     private func send(_ method: String, _ path: String, body: Data? = nil, type: String = "application/json",
-                      timeout: TimeInterval? = nil, preview: PreviewSink? = nil) async throws -> Reply {
+                      timeout: TimeInterval? = nil, pdf: PDFSink? = nil) async throws -> Reply {
         guard let cookie else { throw PaperError("请先连接电子纸。") }
         try Task.checkCancellation()
         do {
-            return try await http.call(method, path, cookie: cookie, body: body, type: type, timeout: timeout, preview: preview)
+            return try await http.call(method, path, cookie: cookie, body: body, type: type, timeout: timeout, pdf: pdf)
         } catch let error as HTTPFailure where method == "GET" && error.status == 401 {
             // Retry only a read, exactly once. A POST/PUT may already have taken effect.
             try Task.checkCancellation()
             if self.cookie == cookie { try await authenticate() }
             try Task.checkCancellation()
-            return try await http.call(method, path, cookie: self.cookie, timeout: timeout, preview: preview)
+            return try await http.call(method, path, cookie: self.cookie, timeout: timeout, pdf: pdf)
         }
     }
 
@@ -138,19 +138,17 @@ actor Reader {
     func preview(_ file: PaperEntry) async throws -> Data {
         guard !file.isFolder, PaperEntry.validID(file.id) else { throw PaperError("请选择 PDF 文件。") }
         return try await previews.load(file) { sink in
-            try await self.send("GET", "/documents/\(file.id)/file", timeout: 90, preview: sink)
+            try await self.send("GET", "/documents/\(file.id)/file", timeout: 90, pdf: sink)
         }
     }
 
     func download(_ file: PaperEntry) async throws -> Data {
         guard !file.isFolder, PaperEntry.validID(file.id) else { throw PaperError("请选择 PDF 文件。") }
-        let reply = try await send("GET", "/documents/\(file.id)/file", timeout: 90)
-        guard reply.http.statusCode == 200, reply.http.value(forHTTPHeaderField: "Content-Range") == nil else {
-            throw PaperError("电子纸只返回了部分文件，请重试。")
-        }
-        let data = reply.data
-        try Wire.validatePDF(data)
-        return data
+        let spool = try PDFSpool()
+        let sink = PDFSink(limit: nil) { try spool.append($0) }
+        try await send("GET", "/documents/\(file.id)/file", timeout: 90, pdf: sink)
+        try Task.checkCancellation()
+        return try spool.finish()
     }
 
     // Neither export nor sync may use the preview cache or re-render pages.
@@ -169,7 +167,7 @@ actor Reader {
         let bytes = try await currentBytes(file)
         previews.invalidate(file.id)
         try Task.checkCancellation()
-        try bytes.write(to: url, options: .withoutOverwriting)
+        try Wire.writeNewPDF(bytes, to: url)
     }
 
     func open(_ file: PaperEntry, page: Int) async throws {
@@ -190,14 +188,15 @@ actor Reader {
     }
 
     @discardableResult
-    func ensureFolder(_ path: String) async throws -> PaperEntry {
+    func ensureFolder(_ path: String, under root: FolderLink? = nil) async throws -> PaperEntry {
         guard PaperEntry.validPath(path) else { throw PaperError("不能创建这个文件夹。") }
+        if let root, path == root.remote { return try await checkedRoot(root) }
         do {
             let entry = try await lookup(path)
             guard entry.isFolder else { throw PaperError("同名文档占用了文件夹路径。") }
             return entry
         } catch let e as HTTPFailure where e.status == 404 && path != "Document" {
-            let parent = try await ensureFolder((path as NSString).deletingLastPathComponent)
+            let parent = try await ensureFolder((path as NSString).deletingLastPathComponent, under: root)
             let fields = ["folder_name": (path as NSString).lastPathComponent.precomposedStringWithCanonicalMapping,
                           "parent_folder_id": parent.id]
             try await send("POST", "/folders2", body: JSONEncoder().encode(fields))
@@ -209,12 +208,37 @@ actor Reader {
 
     // Manual transfers and new files never overwrite a document.
     func uploadNew(_ pdf: Data, to path: String) async throws {
+        _ = try await create(pdf, to: path, source: nil)
+    }
+
+    private func checkedRoot(_ link: FolderLink) async throws -> PaperEntry {
+        let root = try await lookup(link.remote)
+        guard root.isFolder, link.remote == "Document" || root.id == link.folderID else {
+            throw PaperError("电子纸同步目录已被替换，已停止写入。请重新选择目录。")
+        }
+        return root
+    }
+
+    func createLinked(_ pdf: Data, to path: String, source: LinkedSource) async throws -> PaperEntry {
+        let id = try await create(pdf, to: path, source: source)
+        return try await Task { try await verifyWrite(pdf, path: path, expectedID: id) }.value
+    }
+
+    private func create(_ pdf: Data, to path: String, source: LinkedSource?) async throws -> String {
         guard PaperEntry.validPath(path), path.lowercased().hasSuffix(".pdf") else {
             throw PaperError("只能发送 PDF 文件。")
         }
         try Wire.validatePDF(pdf)
         let name = (path as NSString).lastPathComponent.precomposedStringWithCanonicalMapping
-        let folder = try await ensureFolder((path as NSString).deletingLastPathComponent)
+        let parent = (path as NSString).deletingLastPathComponent
+        if let source {
+            guard path == source.link.remote + "/" + source.action.relativePath else {
+                throw PaperError("上传目录已改变，请重新同步。")
+            }
+            // A missing or replaced root must never be silently recreated.
+            if parent != source.link.remote { _ = try await checkedRoot(source.link) }
+        }
+        let folder = try await ensureFolder(parent, under: source?.link)
         do {
             _ = try await lookup(path)
             throw PaperError("电子纸已有「\(name)」，未覆盖。请更名后重试。")
@@ -224,21 +248,30 @@ actor Reader {
         let boundary = "PaperDesk-\(UUID().uuidString)"
         let data = Wire.multipart(filename: name, pdf: pdf, boundary: boundary)
         let fields = ["file_name": name, "parent_folder_id": folder.id, "document_source": ""]
-        try Task.checkCancellation()
-        // Once creation has started, cancellation takes effect between files.
-        // Interrupting between these requests would leave an empty record.
-        try await Task {
+        if let source {
+            _ = try await checkedRoot(source.link)
+            try source.validate()
+        }
+        return try await Self.finishWrite { [self] in
             try await createDocument(fields, body: data, boundary: boundary)
-        }.value
+        }
     }
 
-    private func createDocument(_ fields: [String: String], body: Data, boundary: String) async throws {
+    // Honour cancellation before a mutation. Once it starts, let this file
+    // finish, including verification, even if the user stops the rest of the batch.
+    static func finishWrite<T: Sendable>(_ work: @escaping @Sendable () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        return try await Task { try await work() }.value
+    }
+
+    private func createDocument(_ fields: [String: String], body: Data, boundary: String) async throws -> String {
         struct Created: Decodable { let document_id: String }
         let record = try await send("POST", "/documents2", body: JSONEncoder().encode(fields))
         let id = try record.decoded(Created.self).document_id
         guard PaperEntry.validID(id) else { throw PaperError("设备未返回有效的新文件编号。") }
         try await send("PUT", "/documents/\(id)/file", body: body,
                        type: "multipart/form-data; boundary=\(boundary)", timeout: 90)
+        return id
     }
 
     func verifyWrite(_ bytes: Data, path: String, expectedID: String? = nil) async throws -> PaperEntry {
@@ -252,16 +285,22 @@ actor Reader {
 
     // Only linked sync can update an existing ID, after backing up the observed version.
     // The protocol has no atomic conditional write. Never retry the PUT or delete to recreate.
-    func replaceChecked(_ bytes: Data, entry: PaperEntry, matching digest: String) async throws -> PaperEntry {
+    func replaceChecked(_ bytes: Data, entry: PaperEntry, matching digest: String,
+                        source: LinkedSource? = nil) async throws -> PaperEntry {
         try Wire.validatePDF(bytes)
+        if let source { _ = try await checkedRoot(source.link) }
         let boundary = "PaperDesk-\(UUID().uuidString)"
         let body = Wire.multipart(filename: entry.name, pdf: bytes, boundary: boundary)
         guard try await Wire.digest(currentBytes(entry)) == digest else {
             throw PaperError("电子纸上的「\(entry.name)」又有改动，未覆盖。请重新同步。")
         }
-        previews.invalidate(entry.id)
-        try await send("PUT", "/documents/\(entry.id)/file", body: body,
-                       type: "multipart/form-data; boundary=\(boundary)", timeout: 90)
-        return try await verifyWrite(bytes, path: entry.path, expectedID: entry.id)
+        try source?.validate()
+        return try await Self.finishWrite { [self] in
+            previews.invalidate(entry.id)
+            defer { previews.invalidate(entry.id) }
+            try await send("PUT", "/documents/\(entry.id)/file", body: body,
+                           type: "multipart/form-data; boundary=\(boundary)", timeout: 90)
+            return try await verifyWrite(bytes, path: entry.path, expectedID: entry.id)
+        }
     }
 }

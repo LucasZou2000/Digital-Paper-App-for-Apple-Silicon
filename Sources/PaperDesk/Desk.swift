@@ -301,7 +301,7 @@ enum DeskSheet: String, Identifiable {
         sheet = nil
         run("同步文件夹") {
             self.progress = 0
-            let report = try await plan.run(actions, download: { try await reader.download($0) },
+            let report = try await plan.run(actions, download: { try await reader.currentBytes($0) },
                                upload: { try await reader.uploadNew($0, to: $1) },
                                progress: { [weak self] count, name in
                 await self?.updateProgress(count, actions.count, name)
@@ -321,7 +321,8 @@ enum DeskSheet: String, Identifiable {
         guard connected, !busy, !deviceID.isEmpty else { throw PaperError("请连接电子纸后再设置。") }
         var chosen = try FolderLink(local: local, remote: remote, entries: index)
         if let link, chosen.local == link.local, chosen.remote == link.remote,
-           chosen.localID == link.localID, chosen.folderID == link.folderID { chosen = link }
+           chosen.localID == link.localID, chosen.folderID == link.folderID,
+           chosen.volumeID == link.volumeID { chosen = link }
         defaults.set(try JSONEncoder().encode(chosen), forKey: linkKey)
         link = chosen
         conflicts = []
@@ -338,7 +339,7 @@ enum DeskSheet: String, Identifiable {
 
     // Select both versions for inspection. As with a normal click, never open a preview implicitly.
     func locate(_ conflict: SyncConflict) {
-        guard !busy, let link, let entry = conflict.action.entry else { return }
+        guard !busy, let link, conflict.linkID == link.id, let entry = conflict.action.entry else { return }
         sheet = nil
         run("定位两个版本") {
             try link.validate(self.index)
@@ -357,6 +358,7 @@ enum DeskSheet: String, Identifiable {
             self.directory = folder
             self.local.replace(files, in: folder.path)
             self.local.selected = file.path
+            self.reader?.previews.invalidate(entry.id)
             self.device.move(to: entry.parent)
             self.device.selected = entry.id
             self.notice = "已选中两个版本。双击可分别查看，检查后点「处理冲突」。"
@@ -366,6 +368,16 @@ enum DeskSheet: String, Identifiable {
     func synchronizeLink(initial: [PaperEntry]? = nil,
                          resolution: (SyncConflict, SyncConflict.Choice)? = nil) {
         guard let reader, let link, !busy else { return }
+        if let (conflict, _) = resolution {
+            guard conflict.linkID == link.id, conflicts.contains(where: {
+                $0.id == conflict.id && $0.action.localHash == conflict.action.localHash &&
+                $0.action.entry?.id == conflict.action.entry?.id && $0.remoteHash == conflict.remoteHash
+            }) else {
+                sheet = nil
+                error = "这次选择已过期，请重新检查同步文件夹。"
+                return
+            }
+        }
         let scope = FolderSync(local: link.local, remote: link.remote, deviceID: deviceID)
         sheet = nil
         run(resolution == nil ? "检查同步文件夹" : "重新核对冲突版本") {

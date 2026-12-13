@@ -240,10 +240,11 @@ struct SyncView: View {
 
 struct ConflictView: View {
     @EnvironmentObject private var desk: Desk
+    @ViewState private var selectedID: String?
     @ViewState private var answer: SyncConflict.Choice?
 
     var body: some View {
-        if let conflict = desk.conflicts.first {
+        if let conflict = desk.conflicts.first(where: { $0.id == selectedID }) ?? desk.conflicts.first {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     Label("选择保留的版本", systemImage: "doc.on.doc").font(.title2.bold())
@@ -251,7 +252,16 @@ struct ConflictView: View {
                     Text("待处理 \(desk.conflicts.count) 份").foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 6) {
+                    if desk.conflicts.count > 1 {
+                        Picker("待处理文件", selection: Binding(get: { conflict.id }, set: { id in
+                            answer = nil
+                            selectedID = id
+                        })) {
+                            ForEach(desk.conflicts) { Text($0.id).tag($0.id) }
+                        }
+                    }
                     Text(conflict.id).font(.headline).textSelection(.enabled)
+                        .lineLimit(3).truncationMode(.middle).help(conflict.id)
                     Text(conflict.reason.text)
                 }
                 VStack(alignment: .leading, spacing: 10) {

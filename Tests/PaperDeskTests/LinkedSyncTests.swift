@@ -14,10 +14,12 @@ private actor SimulatedPaper {
     }
 
     nonisolated var peer: SyncPeer {
-        SyncPeer(read: { _ in await self.data }, create: { data, path in
+        SyncPeer(read: { _ in await self.data }, create: { data, path, source in
+            try source.validate()
             await self.edit(data)
             return PaperEntry(id: "doc", path: path, isFolder: false)
-        }, replace: { data, entry, hash in
+        }, replace: { data, entry, hash, source in
+            try source.validate()
             try await self.replace(data, was: hash)
             return entry
         })
@@ -148,5 +150,107 @@ final class LinkedSyncTests {
         await #expect(throws: (any Error).self) { try await self.run(paper) }
         #expect(await paper.data == original)
         #expect(try Data(contentsOf: file) == mac)
+    }
+
+    @Test func anAnswerFromAnEarlierLinkCannotOverwriteANewPair() async throws {
+        try mac.write(to: file)
+        let paper = SimulatedPaper(ink)
+        let conflict = try #require(try await run(paper).conflicts.first)
+        let newLink = try FolderLink(local: root, remote: folder.path, entries: index)
+        await #expect(throws: PaperError.self) {
+            try await self.scope.reconcile(link: newLink, entries: self.index, peer: paper.peer,
+                                           resolution: (conflict, .mac))
+        }
+        #expect(await paper.data == ink)
+        #expect(try backups().isEmpty)
+    }
+
+    @Test func aPenEditDuringTheBackupCannotReplaceTheLocalDocumentWithOldBytes() async throws {
+        try mac.write(to: file)
+        let paper = SimulatedPaper(original)
+        let conflict = try #require(try await run(paper).conflicts.first)
+        var peer = paper.peer
+        let latest = ink
+        peer.read = { _ in
+            let result = await paper.data
+            await paper.edit(latest)
+            return result
+        }
+        await #expect(throws: PaperError.self) {
+            try await self.scope.reconcile(link: self.link, entries: self.index, peer: peer,
+                                           resolution: (conflict, .reader))
+        }
+        #expect(try Data(contentsOf: file) == mac)
+        #expect(await paper.data == ink)
+        #expect(try await run(paper).conflicts.count == 1)
+    }
+
+    @Test func aLocalEditDuringNetworkChecksCannotOverwriteTheReader() async throws {
+        let paper = SimulatedPaper(ink)
+        try mac.write(to: file)
+        let pending = try #require(try await run(paper).conflicts.first)
+        var peer = paper.peer
+        let target = file, edited = original
+        let replace = peer.replace
+        peer.replace = { bytes, entry, digest, source in
+            try edited.write(to: target, options: .atomic)
+            return try await replace(bytes, entry, digest, source)
+        }
+        await #expect(throws: PaperError.self) {
+            try await self.scope.reconcile(link: self.link, entries: self.index, peer: peer,
+                                           resolution: (pending, .mac))
+        }
+        #expect(await paper.data == ink)
+        #expect(try Data(contentsOf: file) == edited)
+        #expect(try backups() == [ink])
+    }
+
+    @Test func stopPreventsANewWriteButLetsAnExistingWriteFinish() async throws {
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await Reader.finishWrite { Issue.record("Started a cancelled write") }
+        }
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+
+        let started = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        let active = Task {
+            try await Reader.finishWrite {
+                started.continuation.yield()
+                for await _ in release.stream { break }
+                try Task.checkCancellation()
+                return true
+            }
+        }
+        for await _ in started.stream { break }
+        active.cancel()
+        release.continuation.finish()
+        started.continuation.finish()
+        #expect(try await active.value)
+    }
+
+    @Test func newCopiesArePrivateAndIncompleteWritesNeverBecomePDFs() throws {
+        let large = Data("%PDF-1.7\n".utf8) + Data(repeating: 42, count: 2_500_000) + Data("\n%%EOF".utf8)
+        try Wire.writeNewPDF(large, to: file)
+        #expect(try Wire.fingerprint(file).hash == Wire.digest(large))
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        #expect(throws: PaperError.self) { try Wire.writeNewPDF(self.mac, to: self.file) }
+        #expect(throws: CancellationError.self) {
+            try Wire.withStagedPDF(self.ink, beside: self.file) { _ in throw CancellationError() }
+        }
+        #expect(try Data(contentsOf: file) == large)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == [file.lastPathComponent])
+    }
+
+    @Test func olderLinkRemainsReadableButAnotherVolumeIsNotTrusted() throws {
+        let data = try JSONEncoder().encode(link)
+        var json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        json.removeValue(forKey: "volumeID")
+        let older = try JSONDecoder().decode(FolderLink.self, from: JSONSerialization.data(withJSONObject: json))
+        try older.validate(index)
+        json["volumeID"] = "another-volume"
+        let changed = try JSONDecoder().decode(FolderLink.self, from: JSONSerialization.data(withJSONObject: json))
+        #expect(throws: PaperError.self) { try changed.validateLocal() }
     }
 }

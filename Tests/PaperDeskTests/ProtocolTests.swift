@@ -109,11 +109,31 @@ func loopbackProtocol() async throws {
     #expect(updated.id == remote.id)
     #expect(try await reader.download(remote) == file)
     let annotated = try await verifyInkExport(reader, source: fresh)
+    try await verifyReplacedRoot(reader, pdf: annotated)
     try await verifyReconnect(reader, original: file, edited: fresh, annotated: annotated)
     let huge = PaperEntry(id: "declared-large", path: "Document/a.pdf", isFolder: false)
     await #expect(throws: PaperError.self) { try await reader.preview(huge) }
     let partial = PaperEntry(id: "partial", path: "Document/b.pdf", isFolder: false)
     await #expect(throws: HTTPFailure.self) { try await reader.preview(partial) }
+    await #expect(throws: HTTPFailure.self) { try await reader.download(partial) }
+    #expect(reader.previews.byteCount == 0)
+}
+
+private func verifyReplacedRoot(_ reader: Reader, pdf: Data) async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try pdf.write(to: root.appendingPathComponent("ShouldStayLocal.pdf"))
+    let path = "Document/Folder-\(UUID().uuidString)"
+    let old = PaperEntry(id: "old", path: path, isFolder: true)
+    let link = try FolderLink(local: root, remote: path, entries: [old])
+    let scope = FolderSync(local: root, remote: path, deviceID: "test")
+    // The snapshot predates the device replacing the folder at this exact path.
+    try await reader.ensureFolder(path)
+    await #expect(throws: (any Error).self) {
+        try await scope.reconcile(link: link, entries: [old], peer: .device(reader))
+    }
+    #expect(try await reader.entries().allSatisfy { !$0.path.hasPrefix(path + "/") })
 }
 
 @MainActor
@@ -201,10 +221,15 @@ private func verifyReconnect(_ reader: Reader, original: Data, edited: Data, ann
 
     try original.write(to: local)
     _ = try await reader.replaceChecked(annotated, entry: doc, matching: Wire.digest(edited))
+    let another = folder.appendingPathComponent("A.pdf")
+    try edited.write(to: another)
+    try await reader.uploadNew(original, to: remote + "/A.pdf")
     desk.attach(reader, serial: "reader-A", entries: try await reader.entries())
     try await waitForSync(desk)
     #expect(desk.sheet == .conflicts)
-    let pending = try #require(desk.conflicts.first)
+    #expect(desk.conflicts.map(\.id) == ["A.pdf", "Test.pdf"])
+    // Handle the second item while the first stays pending.
+    let pending = try #require(desk.conflicts.last)
     #expect(pending.reason == .both)
     #expect(try Data(contentsOf: local) == original)
     #expect(try await reader.download(doc) == annotated)
@@ -212,13 +237,20 @@ private func verifyReconnect(_ reader: Reader, original: Data, edited: Data, ann
     try await waitForSync(desk)
     #expect(desk.local.current?.path == local.path)
     #expect(desk.device.current?.id == doc.id)
-    #expect(desk.preview == nil && desk.conflicts.count == 1)
+    #expect(desk.preview == nil && desk.conflicts.count == 2)
     desk.synchronizeLink(resolution: (pending, .reader))
     try await waitForSync(desk)
-    #expect(desk.conflicts.isEmpty && desk.sheet == nil)
+    #expect(desk.conflicts.map(\.id) == ["A.pdf"] && desk.sheet == .conflicts)
     #expect(try Data(contentsOf: local) == annotated)
     let saved = try #require(desk.backupFolder)
     #expect(try Data(contentsOf: saved.appendingPathComponent("Test.pdf")) == original)
+    let remaining = try #require(desk.conflicts.first)
+    desk.synchronizeLink(resolution: (remaining, .keepBoth))
+    try await waitForSync(desk)
+    #expect(desk.conflicts.isEmpty && desk.sheet == nil)
+    #expect(try Data(contentsOf: another) == edited)
+    let copy = try #require(desk.backupFolder)
+    #expect(try Data(contentsOf: copy.appendingPathComponent("A.pdf")) == original)
     desk.unlinkFolder()
     desk.disconnect()
     desk.attach(reader, serial: "reader-A", entries: try await reader.entries())

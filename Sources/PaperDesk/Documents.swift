@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 
 struct PaperEntry: Identifiable, Hashable, Sendable, Decodable {
     let id: String
@@ -130,7 +131,38 @@ enum Wire {
     }
 
     static func digest(_ bytes: Data) -> String {
-        Data(SHA256.hash(data: bytes)).base64EncodedString().replacingOccurrences(of: "/", with: "_")
+        encodeDigest(SHA256.hash(data: bytes))
+    }
+
+    private static func encodeDigest(_ digest: SHA256.Digest) -> String {
+        Data(digest).base64EncodedString().replacingOccurrences(of: "/", with: "_")
+    }
+
+    // Avoid mapping a file another application may truncate while it is being
+    // saved. A scan holds one chunk, even for files too large to preview.
+    static func fingerprint(_ url: URL) throws -> (hash: String, size: Int) {
+        let invalid = PaperError("无法稳定读取「\(url.lastPathComponent)」，请保存文件后重新同步。")
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw invalid }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var initial = stat()
+        guard fstat(fd, &initial) == 0, initial.st_mode & S_IFMT == S_IFREG else { throw invalid }
+        var hasher = SHA256()
+        var size = 0
+        while true {
+            try Task.checkCancellation()
+            let chunk = try autoreleasepool { try handle.read(upToCount: 1_048_576) }
+            guard let chunk, !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+            size += chunk.count
+        }
+        var final = stat()
+        guard lstat(url.path, &final) == 0, initial.st_dev == final.st_dev, initial.st_ino == final.st_ino,
+              size == initial.st_size, size == final.st_size,
+              initial.st_mtimespec.tv_sec == final.st_mtimespec.tv_sec,
+              initial.st_mtimespec.tv_nsec == final.st_mtimespec.tv_nsec else { throw invalid }
+        return (encodeDigest(hasher.finalize()), size)
     }
 
     static func readLocal(_ url: URL, matching expected: String? = nil) throws -> Data {
@@ -145,6 +177,31 @@ enum Wire {
         }
         try Task.checkCancellation()
         return bytes
+    }
+
+    // Stage beside the destination, so an interrupted transfer cannot leave a
+    // partial .pdf for the next sync. Private permissions apply from creation.
+    static func withStagedPDF(_ data: Data, beside url: URL, commit: (URL) throws -> Void) throws {
+        try Task.checkCancellation()
+        let stage = url.deletingLastPathComponent().appendingPathComponent(".paperdesk-\(UUID().uuidString).tmp")
+        let fd = open(stage.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { unlink(stage.path) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try file.write(contentsOf: data)
+        try file.synchronize()
+        try file.close()
+        try Task.checkCancellation()
+        try commit(stage)
+    }
+
+    static func writeNewPDF(_ data: Data, to url: URL) throws {
+        try withStagedPDF(data, beside: url) { stage in
+            guard renamex_np(stage.path, url.path, UInt32(RENAME_EXCL)) == 0 else {
+                if errno == EEXIST { throw PaperError("「\(url.lastPathComponent)」已存在，未覆盖。") }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
     }
 
     // An earlier EOF may still be present after an interrupted incremental ink save.

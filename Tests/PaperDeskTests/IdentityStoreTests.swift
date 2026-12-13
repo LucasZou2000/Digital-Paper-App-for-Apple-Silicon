@@ -18,6 +18,7 @@ final class IdentityStoreTests {
     @Test func sealedRecordRoundTripAndPermissions() throws {
         let serial = "device/1"
         #expect(try store.read(serial) == nil)
+        #expect(!FileManager.default.fileExists(atPath: store.root.path))
         try store.save(identity, for: serial)
         let key = location(serial, key: true)
         let record = location(serial, key: false)
@@ -68,5 +69,16 @@ final class IdentityStoreTests {
         try FileManager.default.createSymbolicLink(at: key, withDestinationURL: target)
         #expect(throws: PaperError.self) { try store.read("A") }
         #expect(throws: PaperError.self) { try store.save(identity, for: "A") }
+    }
+
+    @Test func truncatedKeyRequiresNewPairingAndNeverRepairsOnRead() throws {
+        try store.save(identity, for: "A")
+        let file = location("A", key: true)
+        try Data().write(to: file)
+        #expect(throws: PaperError.self) { try store.read("A") }
+        #expect(try Data(contentsOf: file).isEmpty)
+        try store.save(identity, for: "A")
+        #expect(try Data(contentsOf: file).count == 32)
+        #expect(try store.read("A")?.clientID == identity.clientID)
     }
 }

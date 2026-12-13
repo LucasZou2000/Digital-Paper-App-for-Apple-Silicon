@@ -177,7 +177,7 @@ struct FolderSync: Sendable, Equatable {
                             backup = old.backup
                         } else {
                             let version = batch + "/" + path
-                            try pdf.write(to: child(version, createParents: true), options: .withoutOverwriting)
+                            try Wire.writeNewPDF(pdf, to: child(version, createParents: true))
                             report.saved += 1
                             report.backupFolder = local.appendingPathComponent(batch, isDirectory: true)
                             backup = version
@@ -186,7 +186,7 @@ struct FolderSync: Sendable, Equatable {
                         report.unchanged += 1
                     }
                 } else {
-                    try pdf.write(to: file, options: .withoutOverwriting)
+                    try Wire.writeNewPDF(pdf, to: file)
                     report.downloaded += 1
                 }
                 let stamp = Stamp(id: entry.id, modified: entry.modified, size: entry.size,
@@ -267,6 +267,15 @@ struct FolderSync: Sendable, Equatable {
     }
 
     private func fileHash(_ url: URL) throws -> String {
-        Wire.digest(try Data(contentsOf: url, options: .mappedIfSafe))
+        try Wire.fingerprint(url).hash
+    }
+
+    @discardableResult
+    func verifyLocal(_ action: SyncAction) throws -> Int {
+        let file = try Wire.fingerprint(child(action.relativePath))
+        guard action.scope == self, file.hash == action.localHash else {
+            throw PaperError("本机文件「\(action.relativePath)」有新改动，未覆盖。请重新同步。")
+        }
+        return file.size
     }
 }
