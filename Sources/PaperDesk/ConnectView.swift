@@ -12,9 +12,18 @@ final class Discovery: NSObject, ObservableObject, NetServiceBrowserDelegate, Ne
     }
 
     func stop() {
+        browser.delegate = nil
         browser.stop()
-        pending.forEach { $0.stop() }
+        pending.forEach { $0.delegate = nil; $0.stop() }
         pending.removeAll()
+    }
+
+    @MainActor static func advertisedHosts() async -> [String] {
+        let discovery = Discovery()
+        discovery.start()
+        defer { discovery.stop() }
+        do { try await Task.sleep(for: .seconds(5)) } catch { return [] }
+        return discovery.hosts.values.sorted()
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
@@ -68,8 +77,12 @@ struct ConnectView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 SecureField("电子纸显示的配对码", text: $pin).focused($pinFocused)
                     .textFieldStyle(.roundedBorder).controlSize(.large).disabled(working)
-                Toggle("在本机加密保存配对记录，下次直接连接", isOn: $remember)
+                Toggle("在本机加密保存配对记录，供以后连接使用", isOn: $remember)
                     .disabled(working)
+                if remember && desk.autoConnectEnabled {
+                    Text("下次启动会自动连接，离线时每 5 分钟重试。可在「电子纸」菜单关闭。")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 Text("密钥与记录分开保存在当前用户目录，不读取钥匙串。同一账户下能读取两者的程序仍可解密。")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
@@ -146,15 +159,10 @@ struct ConnectView: View {
                     }
                 }
                 let reader = Reader(address, identity: identity)
-                try await reader.authenticate()
+                let items = try await reader.initialEntries()
                 try Task.checkCancellation()
-                let items = try await reader.entries()
-                try Task.checkCancellation()
-                if remember {
-                    if isNew { try IdentityStore.live.save(identity, for: serial) }
-                    lastHost = host
-                }
-                desk.attach(reader, serial: serial, entries: items)
+                if remember && isNew { try IdentityStore.live.save(identity, for: serial) }
+                desk.attach(reader, serial: serial, entries: items, savedHost: remember ? host : nil)
             } catch {
                 if !Task.isCancelled { message = error.localizedDescription }
             }

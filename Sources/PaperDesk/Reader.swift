@@ -7,9 +7,9 @@ actor Registration {
 
     init(_ address: ReaderAddress) { http = Channel(address) }
 
-    func serialNumber() async throws -> String {
+    func serialNumber(timeout: TimeInterval = 7) async throws -> String {
         struct Info: Decodable { let serial_number: String }
-        let reply = try await http.call("GET", "/register/information", timeout: 7)
+        let reply = try await http.call("GET", "/register/information", timeout: timeout)
         let serial = try reply.decoded(Info.self).serial_number
         guard !serial.isEmpty, serial.count <= 128 else { throw PaperError("没有收到电子纸的设备编号。") }
         return serial
@@ -66,6 +66,26 @@ actor Reader {
     init(_ address: ReaderAddress, identity: PaperIdentity) {
         self.identity = identity
         http = Channel(address, certificate: identity.certificate)
+    }
+
+    // No other request shares a new session yet. Keep these requests in the
+    // caller's task so opening the manual connection dialog can cancel them.
+    func initialEntries() async throws -> [PaperEntry] {
+        try Task.checkCancellation()
+        try await signIn()
+        return try await entries()
+    }
+
+    func checkSession() async throws {
+        guard let cookie else { throw PaperError("电子纸尚未登录。") }
+        // Resolve a single root entry. Do not renew an expired session here:
+        // a fresh connection should trigger the saved folder sync once.
+        do {
+            try await http.call("GET", "/resolve/entry/path/Document", cookie: cookie, timeout: 5)
+        } catch let error as HTTPFailure where [400, 404, 405, 501].contains(error.status) {
+            // A firmware without root lookup can still return its document index.
+            try await http.call("GET", "/documents2?entry_type=all", cookie: cookie, timeout: 12)
+        }
     }
 
     func authenticate() async throws {

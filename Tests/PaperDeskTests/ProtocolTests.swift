@@ -117,6 +117,85 @@ func loopbackProtocol() async throws {
     await #expect(throws: HTTPFailure.self) { try await reader.preview(partial) }
     await #expect(throws: HTTPFailure.self) { try await reader.download(partial) }
     #expect(reader.previews.byteCount == 0)
+    try await verifyAutomaticConnection(reader, identity: identity, serial: serial,
+                                        original: file, edited: fresh, annotated: annotated)
+}
+
+@MainActor
+private func verifyAutomaticConnection(_ initial: Reader, identity: PaperIdentity, serial: String,
+                                       original: Data, edited: Data, annotated: Data) async throws {
+    let id = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: id))
+    defer { defaults.removePersistentDomain(forName: id) }
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(id, isDirectory: true)
+    let local = root.appendingPathComponent("Local", isDirectory: true)
+    try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = IdentityStore(root: root.appendingPathComponent("Support"))
+    try store.save(identity, for: serial)
+    let file = local.appendingPathComponent("Notes.pdf")
+    let remote = "Document/Auto-" + id
+    let path = remote + "/Notes.pdf"
+    try await initial.uploadNew(original, to: path)
+    let item = try await initial.lookup(path)
+    let previous = Desk(defaults: defaults)
+    previous.attach(initial, serial: serial, entries: try await initial.entries())
+    try previous.configureLink(local: local, remote: remote)
+    try await waitForSync(previous)
+    previous.disconnect()
+    _ = try await initial.replaceChecked(edited, entry: item, matching: Wire.digest(original))
+
+    // Simulate a changed address and the single last-host preference in older builds.
+    defaults.set("old.local", forKey: "readerHost")
+    let search = SavedReaderSearch(store: { store }, discover: { ["127.0.0.1"] }, identify: { address in
+        if address.host == "old.local" { return "UNPAIRED" }
+        return try await Registration(address).serialNumber()
+    })
+    let monitor = AutoConnect(search: search)
+    let desk = Desk(defaults: defaults, autoConnect: monitor)
+    monitor.start(desk)
+    monitor.start(desk)
+    await monitor.attempt?.value
+    try await waitForSync(desk)
+    let session = try #require(desk.reader)
+    #expect(desk.deviceID == serial && desk.remote == remote)
+    #expect(desk.lastHost == "127.0.0.1")
+    #expect(desk.savedHosts == [Wire.digest(Data(serial.utf8)): "127.0.0.1"])
+    #expect(try Data(contentsOf: file) == edited)
+
+    // A healthy session must not download all documents again at every tick.
+    _ = try await session.replaceChecked(annotated, entry: item, matching: Wire.digest(edited))
+    monitor.tick(desk)
+    await monitor.attempt?.value
+    #expect(desk.reader === session && !desk.busy)
+    #expect(try Data(contentsOf: file) == edited)
+
+    // Expire the live session. Recover and sync without closing an unrelated local book.
+    let book = root.appendingPathComponent("Reading.pdf")
+    try original.write(to: book)
+    desk.showLocal(root, root: false, select: book.path)
+    await desk.listing?.value
+    let version = desk.previewVersion
+    try await initial.authenticate()
+    monitor.tick(desk)
+    await monitor.attempt?.value
+    try await waitForSync(desk)
+    #expect(desk.connected && desk.reader !== session)
+    #expect(try Data(contentsOf: file) == annotated)
+    #expect(desk.preview?.file.path == book.path && desk.previewVersion == version)
+
+    // Conflicts remain accessible from the status bar without a surprise sheet.
+    try original.write(to: file)
+    try await initial.authenticate()
+    _ = try await initial.replaceChecked(edited, entry: item, matching: Wire.digest(annotated))
+    monitor.tick(desk)
+    await monitor.attempt?.value
+    try await waitForSync(desk)
+    #expect(desk.conflicts.count == 1 && desk.sheet == nil)
+    #expect(try Data(contentsOf: file) == original)
+    desk.disconnect()
+    monitor.tick(desk)
+    #expect(monitor.attempt == nil && !desk.connected)
 }
 
 private func verifyReplacedRoot(_ reader: Reader, pdf: Data) async throws {

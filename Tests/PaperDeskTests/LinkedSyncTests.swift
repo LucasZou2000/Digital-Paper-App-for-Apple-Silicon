@@ -208,7 +208,7 @@ final class LinkedSyncTests {
     @Test func stopPreventsANewWriteButLetsAnExistingWriteFinish() async throws {
         let cancelled = Task {
             withUnsafeCurrentTask { $0?.cancel() }
-            try await Reader.finishWrite { Issue.record("Started a cancelled write") }
+            try await Reader.finishWrite { _ = Issue.record("Started a cancelled write") }
         }
         await #expect(throws: CancellationError.self) { try await cancelled.value }
 

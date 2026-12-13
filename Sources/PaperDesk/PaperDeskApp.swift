@@ -39,6 +39,8 @@ struct PaperDeskApp: App {
                     windows.openWindow = openWindow
                     #if PAPERDESK_WINDOW_TEST
                     WindowTest.start(desk, openWindow)
+                    #else
+                    desk.autoConnect.start(desk)
                     #endif
                 }
                 .onOpenURL { url in
@@ -48,6 +50,11 @@ struct PaperDeskApp: App {
         }
         .defaultSize(width: 1130, height: 775)
         .commands {
+            CommandMenu("电子纸") {
+                Toggle("自动连接已配对的电子纸", isOn: $desk.autoConnectEnabled)
+                Button("立即查找已配对的电子纸") { desk.autoConnect.tick(desk, requested: true) }
+                    .disabled(!desk.autoConnectEnabled || desk.connected || desk.busy || desk.sheet != nil)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("显示文库") { windows.showLibrary() }.keyboardShortcut("1")
                 Divider()
@@ -135,7 +142,7 @@ struct LibraryView: View {
                     Button(desk.stopping ? "正在停止…" : "停止") { desk.stop() }
                         .disabled(desk.stopping).help("已开始写入电子纸的文件会先完成，再停止后续项目")
                 } else {
-                    Text(desk.notice).lineLimit(1).truncationMode(.middle)
+                    Text(desk.notice).lineLimit(1).truncationMode(.middle).help(desk.notice)
                     Spacer()
                     if !desk.conflicts.isEmpty {
                         Button("处理冲突（\(desk.conflicts.count)）") { desk.sheet = .conflicts }

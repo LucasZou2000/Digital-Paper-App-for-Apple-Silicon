@@ -4,7 +4,7 @@ import Darwin
 
 /// No Keychain access, including migration. This protects a copied record, not
 /// an attacker with read access to both files under the current macOS account.
-struct IdentityStore {
+struct IdentityStore: Sendable {
     static var live: IdentityStore {
         get throws {
             let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -72,6 +72,22 @@ struct IdentityStore {
 
     private func context(_ serial: String) -> Data {
         Data(("PaperDesk identity v1\0" + serial).utf8)
+    }
+
+    // Enumerate opaque names only. Decrypt a record only after a reader has
+    // reported the corresponding serial number.
+    func savedIDs() throws -> Set<String> {
+        try directory(root, create: false)
+        try directory(keys, create: false)
+        try directory(records, create: false)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: records.path), fm.fileExists(atPath: keys.path) else { return [] }
+        let keyNames = Set(try fm.contentsOfDirectory(atPath: keys.path))
+        return Set(try fm.contentsOfDirectory(atPath: records.path).compactMap { file in
+            guard file.hasSuffix(".sealed") else { return nil }
+            let id = String(file.dropLast(".sealed".count))
+            return id.count == 44 && keyNames.contains(id + ".key") ? id : nil
+        })
     }
 
     func read(_ serial: String) throws -> PaperIdentity? {

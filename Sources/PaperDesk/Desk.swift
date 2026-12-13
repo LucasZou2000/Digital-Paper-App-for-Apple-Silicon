@@ -16,7 +16,9 @@ enum DeskSheet: String, Identifiable {
     @Published private(set) var deviceID = ""
     @Published private(set) var preview: PreviewTarget?
     @Published private(set) var previewVersion = 0
-    @Published var sheet: DeskSheet?
+    @Published var sheet: DeskSheet? {
+        didSet { if sheet != nil { autoConnect.cancel() } }
+    }
     @Published var error: String?
     @Published var taskLabel = ""
     @Published private(set) var stopping = false
@@ -33,7 +35,23 @@ enum DeskSheet: String, Identifiable {
     private let defaults: UserDefaults
     private var linkKey: String { "linked." + syncSettingsKey }
 
-    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+    let autoConnect: AutoConnect
+    private(set) var canReconnect = false
+    var lastHost: String? { defaults.string(forKey: "readerHost") }
+    var savedHosts: [String: String] { defaults.dictionary(forKey: "readerHosts") as? [String: String] ?? [:] }
+    @Published var autoConnectEnabled: Bool {
+        didSet {
+            defaults.set(autoConnectEnabled, forKey: "autoConnect")
+            if autoConnectEnabled { autoConnect.tick(self, requested: true) }
+            else { autoConnect.cancel() }
+        }
+    }
+
+    init(defaults: UserDefaults = .standard, autoConnect: AutoConnect? = nil) {
+        self.defaults = defaults
+        self.autoConnect = autoConnect ?? AutoConnect()
+        autoConnectEnabled = defaults.object(forKey: "autoConnect") as? Bool ?? true
+    }
 
     var busy: Bool { job != nil }
     var connected: Bool { reader != nil }
@@ -89,7 +107,8 @@ enum DeskSheet: String, Identifiable {
         if reload { previewVersion += 1 }
     }
 
-    func showLocal(_ url: URL, root: Bool = true, select path: String? = nil, refreshing: Bool = false) {
+    func showLocal(_ url: URL, root: Bool = true, select path: String? = nil,
+                   refreshing: Bool = false, quiet: Bool = false) {
         listing?.cancel()
         let folder = url.standardizedFileURL
         listing = Task {
@@ -118,7 +137,7 @@ enum DeskSheet: String, Identifiable {
                     open(item, on: .local)
                 }
             } catch {
-                if !Task.isCancelled { self.error = error.localizedDescription }
+                if !Task.isCancelled && !quiet { self.error = error.localizedDescription }
             }
         }
     }
@@ -162,7 +181,16 @@ enum DeskSheet: String, Identifiable {
         }
     }
 
-    func attach(_ session: Reader, serial: String, entries: [PaperEntry]) {
+    func attach(_ session: Reader, serial: String, entries: [PaperEntry],
+                savedHost: String? = nil, automatic: Bool = false) {
+        if !automatic { autoConnect.cancel(); autoConnect.resume() }
+        canReconnect = savedHost != nil
+        if let savedHost {
+            var hosts = savedHosts
+            hosts[Wire.digest(Data(serial.utf8))] = savedHost
+            defaults.set(hosts, forKey: "readerHosts")
+            defaults.set(savedHost, forKey: "readerHost")
+        }
         reader?.previews.clear()
         if preview?.shelf == .reader { closePreview() }
         reader = session
@@ -176,14 +204,17 @@ enum DeskSheet: String, Identifiable {
         do {
             let saved = try JSONDecoder().decode(FolderLink.self, from: data)
             link = saved
-            synchronizeLink(initial: entries)
+            synchronizeLink(initial: entries, automatic: automatic)
         } catch {
-            self.error = "无法读取自动同步设置。请在「同步文件夹」中重新选择目录。"
+            let message = "无法读取自动同步设置。请在「同步文件夹」中重新选择目录。"
+            if automatic { notice = message } else { self.error = message }
         }
     }
 
-    func disconnect() {
+    func disconnect(manual: Bool = true) {
         guard !busy else { return }
+        if manual { autoConnect.pause() }
+        canReconnect = false
         link = nil
         conflicts = []
         sharing = false
@@ -192,7 +223,11 @@ enum DeskSheet: String, Identifiable {
         reader = nil
         device = LibraryPane(.reader)
         deviceID = ""
-        notice = "已断开连接"
+        if manual {
+            notice = autoConnectEnabled ? "已断开，本次运行暂停自动连接。可在「电子纸」菜单恢复查找。" : "已断开连接"
+        } else {
+            notice = "电子纸暂时离线，将自动尝试重连"
+        }
     }
 
     func refresh(_ shelf: Shelf) {
@@ -220,7 +255,7 @@ enum DeskSheet: String, Identifiable {
         reconcilePreview(.reader, reload: reloadPreview)
     }
 
-    func run(_ label: String, action: @escaping @MainActor () async throws -> Void) {
+    func run(_ label: String, quiet: Bool = false, action: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }
         taskLabel = label
         notice = ""
@@ -230,6 +265,8 @@ enum DeskSheet: String, Identifiable {
             catch {
                 if Task.isCancelled && (error is CancellationError || (error as? URLError)?.code == .cancelled) {
                     notice = "任务已停止，已完成的项目会保留。请刷新后查看。"
+                } else if quiet {
+                    notice = taskLabel + "未完成 · " + error.localizedDescription
                 } else {
                     self.error = taskLabel + "\n" + error.localizedDescription
                 }
@@ -365,7 +402,7 @@ enum DeskSheet: String, Identifiable {
         }
     }
 
-    func synchronizeLink(initial: [PaperEntry]? = nil,
+    func synchronizeLink(initial: [PaperEntry]? = nil, automatic: Bool = false,
                          resolution: (SyncConflict, SyncConflict.Choice)? = nil) {
         guard let reader, let link, !busy else { return }
         if let (conflict, _) = resolution {
@@ -380,15 +417,17 @@ enum DeskSheet: String, Identifiable {
         }
         let scope = FolderSync(local: link.local, remote: link.remote, deviceID: deviceID)
         sheet = nil
-        run(resolution == nil ? "检查同步文件夹" : "重新核对冲突版本") {
+        run(resolution == nil ? "检查同步文件夹" : "重新核对冲突版本", quiet: automatic) {
             let entries: [PaperEntry]
             if let initial { entries = initial }
             else { entries = try await reader.entries() }
             try Task.checkCancellation()
             try link.validate(entries)
-            if resolution == nil {
-                self.device.replace(entries, in: link.remote)
-                self.showLocal(link.local)
+            if resolution == nil { self.device.replace(entries, in: link.remote) }
+            // A reader can wake up in the middle of a local reading session.
+            if automatic { await self.listing?.value; try Task.checkCancellation() }
+            if resolution == nil && !(automatic && self.preview?.shelf == .local) {
+                self.showLocal(link.local, quiet: automatic)
                 let openFolder = self.listing
                 await openFolder?.value
                 try Task.checkCancellation()
@@ -413,10 +452,13 @@ enum DeskSheet: String, Identifiable {
                 let files = try await PaperEntry.readDirectory(directory)
                 if self.directory == directory {
                     self.local.replace(files)
-                    self.reconcilePreview(.local)
+                    if !automatic || (report.changes.downloaded > 0 &&
+                        (directory == link.local || directory.path.hasPrefix(link.local.path + "/"))) {
+                        self.reconcilePreview(.local)
+                    }
                 }
             }
-            if !self.conflicts.isEmpty { self.sheet = .conflicts }
+            if !automatic && !self.conflicts.isEmpty { self.sheet = .conflicts }
         }
     }
 
