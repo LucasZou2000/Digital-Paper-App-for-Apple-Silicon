@@ -42,6 +42,7 @@ struct TransferView: View {
     private let request: SendRequest
     @ViewState private var target: String
     @ViewState private var preview: SendPlan?
+    private var verb: String { request.external ? "上传" : "传送" }
 
     init(request: SendRequest) {
         self.request = request
@@ -50,15 +51,20 @@ struct TransferView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label("发送清单", systemImage: "arrow.up.doc").font(.title2.bold())
-            FolderPicker(target: $target).lineLimit(1).truncationMode(.middle).help(target)
+            Label(verb + "到电子纸", systemImage: request.external ? "arrow.up.doc" : "arrow.right")
+                .font(.title2.bold())
+            if request.external {
+                FolderPicker(target: $target).lineLimit(1).truncationMode(.middle).help(target)
+            } else {
+                Label(target, systemImage: "ipad").lineLimit(2).truncationMode(.middle).help(target)
+            }
             if let preview, preview.target == target {
                 let uploads = preview.uploads
                 let bytes = uploads.reduce(Int64(0)) { $0 + $1.bytes }
-                Text("发送 \(uploads.count) 份 PDF · \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))　跳过 \(preview.items.count - uploads.count) 项")
+                Text("\(verb) \(uploads.count) 份 PDF · \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))　跳过 \(preview.items.count - uploads.count) 项")
                     .font(.headline)
                 if preview.hasFolders {
-                    Text("保留所选文件夹和子目录层次，只发送 PDF。空目录、隐藏项、链接、文件包和备份目录会跳过。")
+                    Text("保留所选文件夹和子目录层次，只复制 PDF。空目录、隐藏项、链接、文件包和备份目录会跳过。")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 List(preview.items) { item in
@@ -74,10 +80,10 @@ struct TransferView: View {
                 ProgressView("正在检查 PDF 和文件夹…").frame(maxWidth: .infinity, minHeight: 100)
             }
             HStack {
-                Text("仅发送一次，不关联同步目录，不覆盖同名文件。").foregroundStyle(.secondary)
+                Text("仅复制一次，不改变同步设置，不覆盖同名文件。").foregroundStyle(.secondary)
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("发送") {
+                Button(verb) {
                     if let preview, preview.target == target { desk.transfer(preview) }
                 }.keyboardShortcut(.defaultAction)
                     .disabled(preview?.target != target || preview?.uploads.isEmpty != false || desk.busy)

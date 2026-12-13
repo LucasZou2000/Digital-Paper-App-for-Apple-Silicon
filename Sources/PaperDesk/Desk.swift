@@ -2,8 +2,10 @@ import SwiftUI
 import CryptoKit
 import UniformTypeIdentifiers
 
-enum DeskSheet: String, Identifiable {
+enum DeskSheet: Hashable, Identifiable {
     case connect, sync, newFolder, transfer, conflicts
+    case download(PaperEntry), receive(PaperEntry, URL), remove(Shelf, PaperEntry)
+    case syncFolder(Shelf, PaperEntry), compare
     var id: Self { self }
 }
 
@@ -23,8 +25,9 @@ enum DeskSheet: String, Identifiable {
     @Published var taskLabel = ""
     @Published private(set) var stopping = false
     @Published var progress: Double?
-    @Published var notice = "" { didSet { backupFolder = nil } }
+    @Published var notice = "" { didSet { backupFolder = nil; downloadedItem = nil } }
     @Published private(set) var backupFolder: URL?
+    @Published private(set) var downloadedItem: URL?
     @Published private(set) var link: FolderLink?
     @Published private(set) var conflicts: [SyncConflict] = []
     @Published var pending: SendRequest?
@@ -61,6 +64,10 @@ enum DeskSheet: String, Identifiable {
     var remote: String { device.folder }
     var index: [PaperEntry] { device.entries }
     var folders: [String] { ["Document"] + index.filter(\.isFolder).map(\.path).sorted() }
+    var downloadSelection: PaperEntry? {
+        if let preview { return preview.shelf == .reader ? preview.file : nil }
+        return device.current
+    }
 
     func canGoUp(_ shelf: Shelf) -> Bool {
         shelf == .reader ? remote != "Document" : directory != nil && directory?.path != localRoot?.path
@@ -159,17 +166,17 @@ enum DeskSheet: String, Identifiable {
         if send { panel.resolvesAliases = false }
         panel.allowsMultipleSelection = send
         panel.directoryURL = directory
-        panel.prompt = send ? "查看发送清单" : "打开"
-        if panel.runModal() == .OK { accept(panel.urls, send: send) }
+        panel.prompt = send ? "查看上传清单" : "打开"
+        if panel.runModal() == .OK { accept(panel.urls, send: send, external: send) }
     }
 
     @discardableResult
-    func accept(_ urls: [URL], send: Bool = false, to destination: String? = nil) -> Bool {
+    func accept(_ urls: [URL], send: Bool = false, to destination: String? = nil, external: Bool = false) -> Bool {
         guard !busy, sheet == nil, let first = urls.first, urls.allSatisfy(\.isFileURL) else { return false }
         if send {
             let target = destination ?? remote
             guard connected, folders.contains(target) else { return false }
-            pending = SendRequest(urls: urls, target: target)
+            pending = SendRequest(urls: urls, target: target, external: external)
             sheet = .transfer
         } else if first.hasDirectoryPath || (try? first.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
             showLocal(first)
@@ -312,18 +319,19 @@ enum DeskSheet: String, Identifiable {
         }
         let destination = ReaderFolder(path: plan.target, id: plan.folderID)
         let skipped = plan.items.count - files.count
+        let verb = pending?.external == true ? "上传" : "传送"
         sheet = nil
-        run("发送 PDF") {
+        run(verb + "到电子纸") {
             for (n, file) in files.enumerated() {
                 try Task.checkCancellation()
                 let path = plan.target + "/" + file.relativePath
-                self.taskLabel = "发送 \(n+1)/\(files.count) · \(file.relativePath)"
+                self.taskLabel = "\(verb) \(n+1)/\(files.count) · \(file.relativePath)"
                 self.progress = Double(n) / Double(files.count)
                 let bytes = try await file.reviewedBytes()
                 try await reader.uploadNew(bytes, to: path, under: destination)
             }
             self.progress = 1
-            self.notice = "已发送 \(files.count) 份，跳过 \(skipped) 项 · \(plan.target)"
+            self.notice = "已\(verb) \(files.count) 份，跳过 \(skipped) 项 · \(plan.target)"
             self.taskLabel = "刷新电子纸目录"
             try await self.reloadRemote(reader, reloadPreview: false)
         }
@@ -341,6 +349,7 @@ enum DeskSheet: String, Identifiable {
         run("取回最新副本") {
             try await reader.saveLatest(file, to: url)
             self.notice = "已保存 \(url.lastPathComponent)"
+            self.downloadedItem = url
             if let dir = self.directory, dir.path == url.deletingLastPathComponent().path {
                 let files = try await PaperEntry.readDirectory(dir)
                 if self.directory == dir { self.local.replace(files) }
@@ -351,12 +360,12 @@ enum DeskSheet: String, Identifiable {
     func sync(_ plan: FolderSync, actions: [SyncAction]) {
         guard let reader else { return }
         sheet = nil
-        run("同步文件夹") {
+        run("手动比较与补齐") {
             self.progress = 0
             let report = try await plan.run(actions, download: { try await reader.currentBytes($0) },
                                upload: { try await reader.uploadNew($0, to: $1) },
                                progress: { [weak self] count, name in
-                await self?.updateProgress(count, actions.count, name)
+                await self?.updateProgress(count, actions.count, name, operation: "手动处理")
             })
             self.notice = report.summary
             self.backupFolder = report.backupFolder
@@ -477,9 +486,108 @@ enum DeskSheet: String, Identifiable {
         }
     }
 
-    private func updateProgress(_ count: Int, _ total: Int, _ path: String) {
+    private func updateProgress(_ count: Int, _ total: Int, _ path: String, operation: String = "同步") {
         progress = Double(count) / Double(total)
-        taskLabel = "同步 \(count)/\(total) · \(path)"
+        taskLabel = "\(operation) \(count)/\(total) · \(path)"
+    }
+}
+
+extension Desk {
+    func openOnReader(_ file: PaperEntry, page: Int = 1) {
+        guard let reader, !file.isFolder else { return }
+        run("在电子纸上打开") {
+            let current = try await reader.lookup(file.path)
+            guard current.id == file.id, !current.isFolder else { throw PaperError("文档已更换，请刷新。") }
+            try await reader.open(current, page: page)
+            self.notice = "已在电子纸上打开第 \(page) 页"
+        }
+    }
+
+    func download(_ tree: DeviceTree, into directory: DiskItem, from session: Reader, internalTransfer: Bool = false) {
+        guard !busy, reader === session else { return }
+        let verb = internalTransfer ? "传送" : "下载"
+        sheet = nil
+        run(verb + "到本机") {
+            let copy = try await session.copyToMac(tree, into: directory) { [weak self] n, total, file in
+                await self?.fileProgress(n, total, verb + " · " + file)
+            }
+            self.notice = "已\(verb) \(tree.files.count) 份 PDF · \(copy.url.lastPathComponent)"
+            self.downloadedItem = copy.url
+            if self.directory?.standardizedFileURL == directory.url.standardizedFileURL {
+                try await self.refreshLocalAfterAction()
+            }
+        }
+    }
+
+    func syncWarning(for file: PaperEntry, on shelf: Shelf) -> String? {
+        guard let link else { return nil }
+        let base = (shelf == .local ? link.local.path : link.remote).lowercased()
+        let path = file.path.lowercased()
+        if file.isFolder && (path == base || base.hasPrefix(path + "/")) {
+            return "此文件夹包含已关联的同步目录。移除后自动同步将无法使用原目录，需重新设置。"
+        }
+        if path.hasPrefix(base + "/") {
+            return "此项目位于同步目录中。另一端仍有副本时，下次同步可能会将它补回。"
+        }
+        return nil
+    }
+
+    func trash(_ file: PaperEntry, confirmed: DiskItem) {
+        guard !busy, local.entries.contains(file), confirmed.url.path == file.path,
+              confirmed.isFolder == file.isFolder, directory?.path == file.parent else {
+            sheet = nil
+            error = "本机文库已变化，请刷新后重试。"
+            return
+        }
+        sheet = nil
+        run("移到废纸篓") {
+            try Task.checkCancellation()
+            try await Task.detached(priority: .userInitiated) { try confirmed.moveToTrash() }.value
+            self.conflicts.removeAll { conflict in
+                let path = conflict.action.scope.local.appendingPathComponent(conflict.id).path
+                return path == file.path || path.hasPrefix(file.path + "/")
+            }
+            self.notice = "已移到废纸篓 · \(file.name)"
+            try await self.refreshLocalAfterAction()
+        }
+    }
+
+    func removeFromReader(_ tree: DeviceTree, session: Reader, backups: URL = RemovalBackups.directory) {
+        guard !busy, reader === session else { return }
+        sheet = nil
+        run("备份并从电子纸删除") {
+            let batch = try RemovalBackups.createBatch(under: backups)
+            do {
+                try await session.removeAfterBackup(tree, into: batch) { [weak self] n, total, file in
+                    await self?.fileProgress(n, total, file)
+                }
+            } catch {
+                self.notice = "删除未完成，请检查电子纸与本机备份"
+                self.backupFolder = batch.url
+                throw error
+            }
+            let removed = Set(tree.entries.map(\.id))
+            self.conflicts.removeAll { $0.action.entry.map { removed.contains($0.id) } == true }
+            self.replaceIndex(self.index.filter { !removed.contains($0.id) }, reloadPreview: false)
+            self.notice = "已从电子纸删除 · \(tree.root.name)"
+            self.backupFolder = batch.url
+            if let fresh = try? await session.entries(), self.reader === session {
+                self.replaceIndex(fresh, reloadPreview: false)
+            }
+        }
+    }
+
+    private func fileProgress(_ n: Int, _ total: Int, _ name: String) {
+        taskLabel = "\(n)/\(total) · \(name)"
+        progress = Double(n - 1) / Double(max(total, 1))
+    }
+
+    private func refreshLocalAfterAction() async throws {
+        guard let folder = directory else { return }
+        let files = try await PaperEntry.readDirectory(folder)
+        guard directory == folder else { return }
+        local.replace(files)
+        reconcilePreview(.local, reload: false)
     }
 }
 

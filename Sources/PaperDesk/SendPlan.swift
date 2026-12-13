@@ -5,6 +5,7 @@ import Darwin
 struct SendRequest: Sendable {
     let urls: [URL]
     let target: String
+    var external = false
 }
 
 struct SendPlan: Sendable {

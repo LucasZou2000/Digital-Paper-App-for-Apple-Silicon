@@ -110,6 +110,7 @@ func loopbackProtocol() async throws {
     #expect(try await reader.download(remote) == file)
     let annotated = try await verifyInkExport(reader, source: fresh)
     try await verifyFolderDrop(reader, original: file, annotated: annotated)
+    try await verifyDownloadAndRemoval(reader, original: file, annotated: annotated)
     try await verifyReplacedRoot(reader, pdf: annotated)
     try await verifyReconnect(reader, original: file, edited: fresh, annotated: annotated)
     let huge = PaperEntry(id: "declared-large", path: "Document/a.pdf", isFolder: false)
@@ -120,6 +121,86 @@ func loopbackProtocol() async throws {
     #expect(reader.previews.byteCount == 0)
     try await verifyAutomaticConnection(reader, identity: identity, serial: serial,
                                         original: file, edited: fresh, annotated: annotated)
+}
+
+@MainActor private func verifyDownloadAndRemoval(_ reader: Reader, original: Data, annotated: Data) async throws {
+    let id = UUID().uuidString
+    let base = "Document/Actions-" + id
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(id, isDirectory: true)
+    let fm = FileManager.default
+    try fm.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: root) }
+    func directory(_ name: String) throws -> DiskItem {
+        let folder = root.appendingPathComponent(name, isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        return try DiskItem(folder, folder: true)
+    }
+    let left = try directory("Left"), chosen = try directory("Downloaded"), backups = try directory("Deleted")
+    try await reader.uploadNew(annotated, to: base + "/Part/Ink.pdf")
+    let folder = try await reader.lookup(base)
+    let ink = try await reader.lookup(base + "/Part/Ink.pdf")
+    let defaults = try #require(UserDefaults(suiteName: id))
+    defer { defaults.removePersistentDomain(forName: id) }
+    let desk = Desk(defaults: defaults)
+    desk.attach(reader, serial: "actions", entries: try await reader.entries())
+    desk.showLocal(left.url, root: false)
+    await desk.listing?.value
+    let tree = try await reader.tree(folder)
+    desk.sheet = .download(folder)
+    desk.download(tree, into: chosen, from: reader)
+    try await waitForSync(desk)
+    let output = try #require(desk.downloadedItem)
+    #expect(try Data(contentsOf: output.appendingPathComponent("Part/Ink.pdf")) == annotated)
+    #expect(try fm.contentsOfDirectory(atPath: left.url.path).isEmpty)
+    #expect(desk.directory == left.url && desk.link == nil && desk.pending == nil)
+    desk.sheet = .receive(ink, left.url)
+    desk.download(try await reader.tree(ink), into: left, from: reader, internalTransfer: true)
+    try await waitForSync(desk)
+    #expect(try Data(contentsOf: left.url.appendingPathComponent("Ink.pdf")) == annotated)
+    #expect(desk.local.files.map(\.name) == ["Ink.pdf"])
+    let afterCopy = try await reader.entries()
+    #expect(afterCopy.sorted(by: PaperEntry.byName) == desk.index)
+    #expect(try await reader.currentBytes(ink) == annotated)
+    #expect(defaults.dictionary(forKey: desk.syncSettingsKey) == nil)
+    #expect(try fm.contentsOfDirectory(atPath: backups.url.path).isEmpty)
+
+    // A new member after confirmation prevents any deletion.
+    try await reader.uploadNew(original, to: base + "/New.pdf")
+    await #expect(throws: PaperError.self) { try await reader.removeAfterBackup(tree, into: backups) }
+    #expect(try await reader.currentBytes(ink) == annotated)
+    let next = try await reader.lookup(base + "/New.pdf")
+    try await reader.removeAfterBackup(try await reader.tree(next), into: backups)
+    #expect(try Data(contentsOf: backups.url.appendingPathComponent("New.pdf")) == original)
+    #expect(try await reader.entries().allSatisfy { $0.id != next.id })
+    #expect(try await reader.currentBytes(ink) == annotated)
+
+    // Simulate a concurrent change after the backup, before its verification.
+    let reviewed = try await reader.tree(folder)
+    let unsafe = try directory("Stale")
+    await #expect(throws: PaperError.self) {
+        try await reader.removeAfterBackup(reviewed, into: unsafe) { n, total, _ in
+            if n == total {
+                _ = try? await reader.replaceChecked(original, entry: ink, matching: Wire.digest(annotated))
+            }
+        }
+    }
+    #expect(try await reader.currentBytes(ink) == original)
+    #expect(try Data(contentsOf: unsafe.url.appendingPathComponent(folder.name + "/Part/Ink.pdf")) == annotated)
+    _ = try await reader.replaceChecked(annotated, entry: ink, matching: Wire.digest(original))
+    desk.device.move(to: ink.parent)
+    desk.open(ink, on: .reader)
+    #expect(desk.preview?.file.id == ink.id)
+    desk.sheet = .remove(.reader, folder)
+    let vault = root.appendingPathComponent("PaperDesk Backups/Deleted", isDirectory: true)
+    desk.removeFromReader(try await reader.tree(folder), session: reader, backups: vault)
+    try await waitForSync(desk)
+    let batch = try #require(desk.backupFolder)
+    #expect(batch.deletingLastPathComponent().path == vault.path)
+    #expect(try Data(contentsOf: batch.appendingPathComponent(folder.name + "/Part/Ink.pdf")) == annotated)
+    #expect(desk.preview == nil && desk.remote == "Document" && desk.sheet == nil)
+    #expect(desk.index.allSatisfy { $0.path != base && !$0.path.hasPrefix(base + "/") })
+    #expect(try await reader.entries().allSatisfy { $0.path != base && !$0.path.hasPrefix(base + "/") })
+    #expect(try Data(contentsOf: left.url.appendingPathComponent("Ink.pdf")) == annotated)
 }
 
 @MainActor private func verifyFolderDrop(_ reader: Reader, original: Data, annotated: Data) async throws {
@@ -168,6 +249,17 @@ func loopbackProtocol() async throws {
         #expect(try await reader.currentBytes(file) == expected)
     }
     #expect(SendPlan(request.urls, to: target, existing: desk.index).uploads.isEmpty)
+    let notes = try await reader.lookup(target + "/笔迹.pdf")
+    let download = root.appendingPathComponent("另存", isDirectory: true)
+    try FileManager.default.createDirectory(at: download, withIntermediateDirectories: false)
+    desk.sheet = .download(notes)
+    desk.download(try await reader.tree(notes), into: try DiskItem(download, folder: true), from: reader)
+    try await waitForSync(desk)
+    #expect(try Data(contentsOf: download.appendingPathComponent("笔迹.pdf")) == annotated)
+    #expect(desk.directory == book && desk.link == originalLink && desk.remote == "Document")
+    #expect(try FileManager.default.contentsOfDirectory(atPath: synced.path).isEmpty)
+    #expect(desk.syncWarning(for: notes, on: .reader) == nil)
+    #expect(desk.syncWarning(for: try await reader.lookup(linkedTarget), on: .reader) != nil)
     let stale = ReaderFolder(path: target, id: "previous-folder-id")
     await #expect(throws: PaperError.self) {
         try await reader.uploadNew(original, to: target + "/New/Unsafe.pdf", under: stale)

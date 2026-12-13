@@ -125,7 +125,7 @@ actor Reader {
         do {
             return try await http.call(method, path, cookie: cookie, body: body, type: type, timeout: timeout, pdf: pdf)
         } catch let error as HTTPFailure where method == "GET" && error.status == 401 {
-            // Retry only a read, exactly once. A POST/PUT may already have taken effect.
+            // Retry only a read, exactly once. A write or delete may already have taken effect.
             try Task.checkCancellation()
             if self.cookie == cookie { try await authenticate() }
             try Task.checkCancellation()
@@ -189,6 +189,58 @@ actor Reader {
             throw PaperError("电子纸上的文档已更换，请先刷新。")
         }
         return try await download(latest)
+    }
+
+    func tree(_ selected: PaperEntry) async throws -> DeviceTree {
+        let index = selected.isFolder ? try await entries() : [try await lookup(selected.path)]
+        return try DeviceTree(selected, index: index)
+    }
+
+    private func requireCurrent(_ selection: DeviceTree) async throws {
+        guard try await tree(selection.root) == selection else {
+            throw PaperError("电子纸上的内容已变化，请刷新并重新确认。")
+        }
+    }
+
+    func copyToMac(_ selection: DeviceTree, into directory: DiskItem,
+                   progress: DeviceTree.Progress = { _, _, _ in }) async throws -> DeviceTree.Copy {
+        try await requireCurrent(selection)
+        return try await selection.copy(into: directory, read: { entry in
+            let bytes = try await self.currentBytes(entry)
+            self.previews.invalidate(entry.id)
+            return bytes
+        }, progress: progress)
+    }
+
+    // Never called by transfer or sync. Only issue a single DELETE after
+    // verifying the backup and rechecking the membership of the reviewed tree.
+    func removeAfterBackup(_ selection: DeviceTree, into batch: DiskItem,
+                           progress: DeviceTree.Progress = { _, _, _ in }) async throws {
+        let root = selection.root
+        let copy = try await copyToMac(selection, into: batch) { n, total, name in
+            await progress(n, total * 2, "备份 · " + name)
+        }
+        try await selection.verifyBackup(copy, read: { try await self.currentBytes($0) }) { n, total, name in
+            await progress(n + total, total * 2, "核对 · " + name)
+        }
+        try await requireCurrent(selection)
+        let current = try await lookup(root.path)
+        guard current.id == root.id, current.isFolder == root.isFolder, current.path != "Document" else {
+            throw PaperError("电子纸项目已被替换，未删除。")
+        }
+        let endpoint = (root.isFolder ? "/folders/" : "/documents/") + root.id
+        try await Self.finishWrite { [self] in
+            defer { previews.clear() }
+            do {
+                try await send("DELETE", endpoint, timeout: 90)
+                do {
+                    _ = try await lookup(root.path)
+                } catch let failure as HTTPFailure where failure.status == 404 { return }
+            } catch {
+                throw PaperError("删除未能确认，请先刷新电子纸目录。已保留本机备份。\n" + error.localizedDescription)
+            }
+            throw PaperError("设备上的同名项目仍然存在。已保留备份，没有重试删除。")
+        }
     }
 
     func saveLatest(_ file: PaperEntry, to url: URL) async throws {

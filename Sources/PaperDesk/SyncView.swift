@@ -26,7 +26,7 @@ struct SyncRows: View {
     var body: some View {
         List(changes) { action in
             HStack(spacing: 10) {
-                Toggle("同步此文件", isOn: Binding(
+                Toggle("处理此文件", isOn: Binding(
                     get: { !excluded.contains(action.id) },
                     set: { if $0 { excluded.remove(action.id) } else { excluded.insert(action.id) } }
                 )).labelsHidden().toggleStyle(.checkbox).accessibilityLabel(action.relativePath)
@@ -50,10 +50,12 @@ struct SyncRows: View {
 struct SyncView: View {
     @EnvironmentObject private var desk: Desk
     @Environment(\.dismiss) private var dismiss
+    var manualOnly = false
+    var focus: PreviewTarget?
     @ViewState private var local: URL?
     @ViewState private var remote = "Document"
-    private enum Mode { case linked, manual, pull }
-    @ViewState private var mode = Mode.linked
+    private enum Mode { case manual, pull }
+    @ViewState private var mode = Mode.manual
     @ViewState private var confirming = false
     private var onlyBackup: Bool { mode == .pull }
     @ViewState private var plan: FolderSync?
@@ -66,13 +68,16 @@ struct SyncView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
-                Label("同步文件夹", systemImage: "arrow.triangle.2.circlepath").font(.title2.bold())
+                Label(manualOnly ? "手动比较文件夹" : "自动同步文件夹",
+                      systemImage: manualOnly ? "rectangle.split.2x1" : "arrow.triangle.2.circlepath")
+                    .font(.title2.bold())
                 Spacer()
-                Picker("同步方式", selection: $mode) {
-                    Text("连接时自动同步").tag(Mode.linked)
-                    Text("手动双向补齐").tag(Mode.manual)
-                    Text("只从电子纸取回").tag(Mode.pull)
-                }.pickerStyle(.segmented).labelsHidden().fixedSize().disabled(scanning != nil)
+                if manualOnly {
+                    Picker("比较方式", selection: $mode) {
+                        Text("双向补齐").tag(Mode.manual)
+                        Text("只从电子纸取回").tag(Mode.pull)
+                    }.pickerStyle(.segmented).labelsHidden().fixedSize().disabled(scanning != nil)
+                }
             }
             HStack(spacing: 16) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -91,16 +96,15 @@ struct SyncView: View {
                         .help(remote).frame(maxWidth: .infinity)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.disabled(scanning != nil)
-            if mode == .linked {
-                automatic
-            } else {
-                manual
-            }
+            if manualOnly { manual } else { automatic }
         }
         .padding(24).frame(width: 766)
         .onAppear {
-            let old = UserDefaults.standard.dictionary(forKey: desk.syncSettingsKey) as? [String: String]
-            if let link = desk.link {
+            let old = manualOnly ? UserDefaults.standard.dictionary(forKey: desk.syncSettingsKey) as? [String: String] : nil
+            if let focus {
+                local = focus.shelf == .local ? URL(fileURLWithPath: focus.file.path, isDirectory: true) : desk.directory
+                remote = focus.shelf == .reader ? focus.file.path : desk.remote
+            } else if !manualOnly, let link = desk.link {
                 local = link.local
                 remote = desk.folders.contains(link.remote) ? link.remote : ""
             } else if let folder = desk.directory {
@@ -110,7 +114,7 @@ struct SyncView: View {
                 local = old?["local"].map { URL(fileURLWithPath: $0, isDirectory: true) }
                 remote = old?["remote"].flatMap { desk.folders.contains($0) ? $0 : nil } ?? desk.remote
             }
-            if desk.link == nil, let old { mode = old["direction"] == "pull" ? .pull : .manual }
+            if manualOnly, let old { mode = old["direction"] == "pull" ? .pull : .manual }
         }
         .onChange(of: local) { reset() }
         .onChange(of: remote) { reset() }
@@ -163,7 +167,7 @@ struct SyncView: View {
     @ViewBuilder private var manual: some View {
         Text(onlyBackup
              ? "逐份取回勾选的 PDF 核对笔迹。内容有差异时另存到 PaperDesk Backups，保留本机原稿。"
-             : "补齐两端缺少的 PDF，不同步删除。内容有差异时，将电子纸副本另存到 PaperDesk Backups。")
+             : "本次只补齐两端缺少的 PDF，不设置自动同步。内容有差异时，将电子纸副本另存到 PaperDesk Backups。")
             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         GroupBox {
             if scanning != nil {

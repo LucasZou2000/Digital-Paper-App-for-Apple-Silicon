@@ -54,6 +54,14 @@ struct PaperDeskApp: App {
                 Toggle("自动连接已配对的电子纸", isOn: $desk.autoConnectEnabled)
                 Button("立即查找已配对的电子纸") { desk.autoConnect.tick(desk, requested: true) }
                     .disabled(!desk.autoConnectEnabled || desk.connected || desk.busy || desk.sheet != nil)
+                Divider()
+                Button("手动比较与补齐…") { windows.showLibrary(); desk.sheet = .compare }
+                    .disabled(!desk.connected || desk.busy || desk.sheet != nil)
+                Button("查看删除备份") {
+                    if FileManager.default.fileExists(atPath: RemovalBackups.directory.path) {
+                        NSWorkspace.shared.open(RemovalBackups.directory)
+                    } else { windows.showLibrary(); desk.notice = "本机还没有电子纸删除备份" }
+                }
             }
             CommandGroup(replacing: .newItem) {
                 Button("显示文库") { windows.showLibrary() }.keyboardShortcut("1")
@@ -67,9 +75,16 @@ struct PaperDeskApp: App {
                     if let target = desk.preview { desk.refresh(target.shelf) }
                     else { desk.refresh(.local); desk.refresh(.reader) }
                 }.keyboardShortcut("r").disabled(desk.busy || desk.sheet != nil)
-                Button("发送 PDF 或文件夹…") { windows.showLibrary(); desk.choosePDFs(send: true) }
+                Button("上传 PDF 或文件夹…") { windows.showLibrary(); desk.choosePDFs(send: true) }
                     .keyboardShortcut("u").disabled(!desk.connected || desk.busy || desk.sheet != nil)
-                Button("同步文件夹…") { windows.showLibrary(); desk.sheet = .sync }
+                Button("下载到本机…") {
+                    if let file = desk.downloadSelection {
+                        windows.showLibrary()
+                        desk.sheet = .download(file)
+                    }
+                }.keyboardShortcut("d", modifiers: [.command, .shift])
+                    .disabled(!desk.connected || desk.busy || desk.sheet != nil || desk.downloadSelection == nil)
+                Button("自动同步文件夹…") { windows.showLibrary(); desk.sheet = .sync }
                     .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!desk.connected || desk.busy || desk.sheet != nil)
             }
         }
@@ -119,6 +134,11 @@ struct LibraryView: View {
             switch sheet {
             case .connect: ConnectView()
             case .sync: SyncView()
+            case .compare: SyncView(manualOnly: true)
+            case .syncFolder(let shelf, let file): SyncView(focus: PreviewTarget(shelf: shelf, file: file))
+            case .download(let file): FileActionView(file: file, shelf: .reader)
+            case .receive(let file, let folder): FileActionView(file: file, shelf: .reader, paneDestination: folder)
+            case .remove(let shelf, let file): FileActionView(file: file, shelf: shelf, deleting: true)
             case .conflicts: ConflictView()
             case .newFolder: NewFolderView()
             case .transfer:
@@ -154,6 +174,10 @@ struct LibraryView: View {
                             NSWorkspace.shared.activateFileViewerSelecting([folder])
                         }.help(folder.path)
                     }
+                    if let file = desk.downloadedItem {
+                        Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                            .help(file.path)
+                    }
                     if !desk.notice.isEmpty {
                         Button { desk.notice = "" } label: { Image(systemName: "xmark") }
                             .buttonStyle(.plain).help("关闭提示")
@@ -171,10 +195,15 @@ struct LibraryView: View {
                 .help("打开本机 PDF").disabled(desk.busy)
         }
         ToolbarItemGroup {
-            Button { desk.choosePDFs(send: true) } label: { Label("发送", systemImage: "arrow.up.doc") }
-                .help("发送 PDF 或整个文件夹").disabled(!desk.connected || desk.busy)
+            Button { desk.choosePDFs(send: true) } label: { Label("上传", systemImage: "arrow.up.doc") }
+                .help("从访达选择 PDF 或文件夹上传").disabled(!desk.connected || desk.busy)
+            Button {
+                if let file = desk.downloadSelection { desk.sheet = .download(file) }
+            } label: { Label("下载", systemImage: "arrow.down.doc") }
+                .help("下载选中的电子纸项目，可另选本机目录")
+                .disabled(!desk.connected || desk.busy || desk.downloadSelection == nil)
             Button { desk.sheet = .sync } label: { Label("同步", systemImage: "arrow.triangle.2.circlepath") }
-                .help("设置自动同步文件夹或手动传输 PDF").disabled(!desk.connected || desk.busy)
+                .help("设置连接时自动同步的目录").disabled(!desk.connected || desk.busy)
             Button {
                 desk.sharing = true
                 openWindow(id: "presentation")
