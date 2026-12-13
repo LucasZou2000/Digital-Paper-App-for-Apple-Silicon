@@ -67,7 +67,7 @@ struct PaperDeskApp: App {
                     if let target = desk.preview { desk.refresh(target.shelf) }
                     else { desk.refresh(.local); desk.refresh(.reader) }
                 }.keyboardShortcut("r").disabled(desk.busy || desk.sheet != nil)
-                Button("发送 PDF…") { windows.showLibrary(); desk.choosePDFs(send: true) }
+                Button("发送 PDF 或文件夹…") { windows.showLibrary(); desk.choosePDFs(send: true) }
                     .keyboardShortcut("u").disabled(!desk.connected || desk.busy || desk.sheet != nil)
                 Button("同步文件夹…") { windows.showLibrary(); desk.sheet = .sync }
                     .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!desk.connected || desk.busy || desk.sheet != nil)
@@ -121,7 +121,8 @@ struct LibraryView: View {
             case .sync: SyncView()
             case .conflicts: ConflictView()
             case .newFolder: NewFolderView()
-            case .transfer: TransferView()
+            case .transfer:
+                if let request = desk.pending { TransferView(request: request) }
             }
         }
         .alert("操作未完成", isPresented: Binding(get: { desk.error != nil }, set: { if !$0 { desk.error = nil } })) {
@@ -171,7 +172,7 @@ struct LibraryView: View {
         }
         ToolbarItemGroup {
             Button { desk.choosePDFs(send: true) } label: { Label("发送", systemImage: "arrow.up.doc") }
-                .help("发送一份或多份 PDF").disabled(!desk.connected || desk.busy)
+                .help("发送 PDF 或整个文件夹").disabled(!desk.connected || desk.busy)
             Button { desk.sheet = .sync } label: { Label("同步", systemImage: "arrow.triangle.2.circlepath") }
                 .help("设置自动同步文件夹或手动传输 PDF").disabled(!desk.connected || desk.busy)
             Button {

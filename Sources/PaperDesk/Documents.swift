@@ -140,7 +140,7 @@ enum Wire {
 
     // Avoid mapping a file another application may truncate while it is being
     // saved. A scan holds one chunk, even for files too large to preview.
-    static func fingerprint(_ url: URL) throws -> (hash: String, size: Int) {
+    static func fingerprint(_ url: URL, checkPDF: Bool = false) throws -> (hash: String, size: Int) {
         let invalid = PaperError("无法稳定读取「\(url.lastPathComponent)」，请保存文件后重新同步。")
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw invalid }
@@ -150,10 +150,16 @@ enum Wire {
         guard fstat(fd, &initial) == 0, initial.st_mode & S_IFMT == S_IFREG else { throw invalid }
         var hasher = SHA256()
         var size = 0
+        var header = Data(), tail = Data()
         while true {
             try Task.checkCancellation()
             let chunk = try autoreleasepool { try handle.read(upToCount: 1_048_576) }
             guard let chunk, !chunk.isEmpty else { break }
+            if checkPDF {
+                if header.count < 1024 { header.append(chunk.prefix(1024 - header.count)) }
+                if chunk.count >= 4096 { tail = Data(chunk.suffix(4096)) }
+                else { tail = Data((tail + chunk).suffix(4096)) }
+            }
             hasher.update(data: chunk)
             size += chunk.count
         }
@@ -162,6 +168,7 @@ enum Wire {
               size == initial.st_size, size == final.st_size,
               initial.st_mtimespec.tv_sec == final.st_mtimespec.tv_sec,
               initial.st_mtimespec.tv_nsec == final.st_mtimespec.tv_nsec else { throw invalid }
+        if checkPDF { try validatePDF(header: header, tail: tail) }
         return (encodeDigest(hasher.finalize()), size)
     }
 
@@ -206,59 +213,14 @@ enum Wire {
 
     // An earlier EOF may still be present after an interrupted incremental ink save.
     static func validatePDF(_ data: Data) throws {
-        guard data.prefix(1024).range(of: Data("%PDF-".utf8)) != nil,
-              let end = data.suffix(4096).range(of: Data("%%EOF".utf8), options: .backwards),
-              data[end.upperBound...].allSatisfy({ [0, 9, 10, 12, 13, 32].contains($0) }) else {
+        try validatePDF(header: data.prefix(1024), tail: data.suffix(4096))
+    }
+
+    private static func validatePDF(header: Data, tail: Data) throws {
+        guard header.range(of: Data("%PDF-".utf8)) != nil,
+              let end = tail.range(of: Data("%%EOF".utf8), options: .backwards),
+              tail[end.upperBound...].allSatisfy({ [0, 9, 10, 12, 13, 32].contains($0) }) else {
             throw PaperError("PDF 数据不完整，已停止传输。")
-        }
-    }
-}
-
-/// A direct send only includes the reviewed files. A fresh device-side lookup
-/// still guards each creation, even if the directory changed after preview.
-struct SendPlan: Sendable {
-    struct Item: Identifiable, Sendable {
-        let id: Int
-        let url: URL
-        let bytes: Int64
-        let skip: String?
-        fileprivate let digest: String?
-
-        func reviewedBytes() async throws -> Data {
-            guard let digest else { throw PaperError("请重新检查发送清单。") }
-            return try Wire.readLocal(url, matching: digest)
-        }
-    }
-
-    let target: String
-    let items: [Item]
-    var uploads: [Item] { items.filter { $0.skip == nil } }
-
-    init(_ urls: [URL], to target: String, existing: [PaperEntry]) {
-        self.target = target
-        let occupied = Set(existing.map { $0.path.lowercased() })
-        var planned = Set<String>()
-        items = urls.enumerated().map { i, url in
-            let path = target + "/" + url.lastPathComponent
-            let key = path.lowercased()
-            let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-            let skip: String?
-            var digest: String?
-            if !PaperEntry.validPath(path) || !url.isFileURL || url.pathExtension.lowercased() != "pdf"
-                || info?.isSymbolicLink == true || info?.isRegularFile != true || (info?.fileSize ?? 0) == 0 {
-                skip = "文件不可用"
-            } else if occupied.contains(key) {
-                skip = "设备已有"
-            } else if planned.contains(key) {
-                skip = "清单重名"
-            } else if let bytes = try? Wire.readLocal(url) {
-                planned.insert(key)
-                digest = Wire.digest(bytes)
-                skip = nil
-            } else {
-                skip = "无法读取或 PDF 不完整"
-            }
-            return Item(id: i, url: url, bytes: Int64(info?.fileSize ?? 0), skip: skip, digest: digest)
         }
     }
 }

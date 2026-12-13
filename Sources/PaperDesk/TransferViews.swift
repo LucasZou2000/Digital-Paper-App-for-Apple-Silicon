@@ -39,32 +39,42 @@ struct NewFolderView: View {
 struct TransferView: View {
     @EnvironmentObject private var desk: Desk
     @Environment(\.dismiss) private var dismiss
-    @ViewState private var target = "Document"
+    private let request: SendRequest
+    @ViewState private var target: String
     @ViewState private var preview: SendPlan?
+
+    init(request: SendRequest) {
+        self.request = request
+        _target = ViewState(initialValue: request.target)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Label("发送清单", systemImage: "arrow.up.doc").font(.title2.bold())
-            FolderPicker(target: $target)
+            FolderPicker(target: $target).lineLimit(1).truncationMode(.middle).help(target)
             if let preview, preview.target == target {
                 let uploads = preview.uploads
                 let bytes = uploads.reduce(Int64(0)) { $0 + $1.bytes }
-                Text("发送 \(uploads.count) 份 · \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))　跳过 \(preview.items.count - uploads.count) 份")
+                Text("发送 \(uploads.count) 份 PDF · \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))　跳过 \(preview.items.count - uploads.count) 项")
                     .font(.headline)
+                if preview.hasFolders {
+                    Text("保留所选文件夹和子目录层次，只发送 PDF。空目录、隐藏项、链接、文件包和备份目录会跳过。")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 List(preview.items) { item in
                     HStack {
-                        Label(item.url.lastPathComponent, systemImage: item.skip == nil ? "doc" : "minus.circle")
-                            .lineLimit(1).truncationMode(.middle).help(item.url.path)
+                        Label(item.relativePath, systemImage: item.skip == nil ? "doc.text" : "minus.circle")
+                            .lineLimit(1).truncationMode(.middle).help("\(item.url.path)\n→ \(target)/\(item.relativePath)")
                         Spacer()
                         Text(item.skip ?? ByteCountFormatter.string(fromByteCount: item.bytes, countStyle: .file))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondary).fixedSize()
                     }
                 }.frame(height: min(250, CGFloat(30 * preview.items.count + 24))).border(.quaternary)
             } else {
-                ProgressView("检查文件…").frame(maxWidth: .infinity, minHeight: 100)
+                ProgressView("正在检查 PDF 和文件夹…").frame(maxWidth: .infinity, minHeight: 100)
             }
             HStack {
-                Text("同名文件不会覆盖，已有批注保留。").foregroundStyle(.secondary)
+                Text("仅发送一次，不关联同步目录，不覆盖同名文件。").foregroundStyle(.secondary)
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("发送") {
@@ -72,11 +82,10 @@ struct TransferView: View {
                 }.keyboardShortcut(.defaultAction)
                     .disabled(preview?.target != target || preview?.uploads.isEmpty != false || desk.busy)
             }
-        }.padding(24).frame(width: 510)
-        .onAppear { target = desk.remote }
-        .onDisappear { desk.pending = [] }
+        }.padding(24).frame(width: 590)
+        .onDisappear { desk.pending = nil }
         .task(id: target) {
-            let folder = target, urls = desk.pending, entries = desk.index
+            let folder = target, urls = request.urls, entries = desk.index
             let work = Task.detached(priority: .userInitiated) {
                 SendPlan(urls, to: folder, existing: entries)
             }

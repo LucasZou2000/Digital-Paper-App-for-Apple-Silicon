@@ -55,6 +55,17 @@ actor Registration {
     }
 }
 
+/// Both a one-time drop and a linked sync can pin the selected parent, even
+/// when some directories below it still have to be created.
+struct ReaderFolder: Sendable {
+    let path: String
+    let id: String?
+}
+
+private extension FolderLink {
+    var destination: ReaderFolder { ReaderFolder(path: remote, id: folderID) }
+}
+
 actor Reader {
     private let http: Channel
     private let identity: PaperIdentity
@@ -208,9 +219,9 @@ actor Reader {
     }
 
     @discardableResult
-    func ensureFolder(_ path: String, under root: FolderLink? = nil) async throws -> PaperEntry {
+    func ensureFolder(_ path: String, under root: ReaderFolder? = nil) async throws -> PaperEntry {
         guard PaperEntry.validPath(path) else { throw PaperError("不能创建这个文件夹。") }
-        if let root, path == root.remote { return try await checkedRoot(root) }
+        if let root, path == root.path { return try await checkedRoot(root) }
         do {
             let entry = try await lookup(path)
             guard entry.isFolder else { throw PaperError("同名文档占用了文件夹路径。") }
@@ -227,14 +238,14 @@ actor Reader {
     }
 
     // Manual transfers and new files never overwrite a document.
-    func uploadNew(_ pdf: Data, to path: String) async throws {
-        _ = try await create(pdf, to: path, source: nil)
+    func uploadNew(_ pdf: Data, to path: String, under destination: ReaderFolder? = nil) async throws {
+        _ = try await create(pdf, to: path, source: nil, destination: destination)
     }
 
-    private func checkedRoot(_ link: FolderLink) async throws -> PaperEntry {
-        let root = try await lookup(link.remote)
-        guard root.isFolder, link.remote == "Document" || root.id == link.folderID else {
-            throw PaperError("电子纸同步目录已被替换，已停止写入。请重新选择目录。")
+    private func checkedRoot(_ folder: ReaderFolder) async throws -> PaperEntry {
+        let root = try await lookup(folder.path)
+        guard root.isFolder, folder.path == "Document" || root.id == folder.id else {
+            throw PaperError("电子纸目标目录已被替换，已停止写入。请重新选择目录。")
         }
         return root
     }
@@ -244,21 +255,26 @@ actor Reader {
         return try await Task { try await verifyWrite(pdf, path: path, expectedID: id) }.value
     }
 
-    private func create(_ pdf: Data, to path: String, source: LinkedSource?) async throws -> String {
+    private func create(_ pdf: Data, to path: String, source: LinkedSource?,
+                        destination: ReaderFolder? = nil) async throws -> String {
         guard PaperEntry.validPath(path), path.lowercased().hasSuffix(".pdf") else {
             throw PaperError("只能发送 PDF 文件。")
         }
         try Wire.validatePDF(pdf)
         let name = (path as NSString).lastPathComponent.precomposedStringWithCanonicalMapping
         let parent = (path as NSString).deletingLastPathComponent
-        if let source {
-            guard path == source.link.remote + "/" + source.action.relativePath else {
-                throw PaperError("上传目录已改变，请重新同步。")
+        let root = source?.link.destination ?? destination
+        if let source, path != source.link.remote + "/" + source.action.relativePath {
+            throw PaperError("上传目录已改变，请重新同步。")
+        }
+        if let root {
+            guard path.hasPrefix(root.path + "/") else {
+                throw PaperError("目标路径已改变，请重新检查发送清单。")
             }
             // A missing or replaced root must never be silently recreated.
-            if parent != source.link.remote { _ = try await checkedRoot(source.link) }
+            if parent != root.path, root.path != "Document" { _ = try await checkedRoot(root) }
         }
-        let folder = try await ensureFolder(parent, under: source?.link)
+        let folder = try await ensureFolder(parent, under: root)
         do {
             _ = try await lookup(path)
             throw PaperError("电子纸已有「\(name)」，未覆盖。请更名后重试。")
@@ -268,10 +284,8 @@ actor Reader {
         let boundary = "PaperDesk-\(UUID().uuidString)"
         let data = Wire.multipart(filename: name, pdf: pdf, boundary: boundary)
         let fields = ["file_name": name, "parent_folder_id": folder.id, "document_source": ""]
-        if let source {
-            _ = try await checkedRoot(source.link)
-            try source.validate()
-        }
+        if let root, root.path != "Document" { _ = try await checkedRoot(root) }
+        try source?.validate()
         return try await Self.finishWrite { [self] in
             try await createDocument(fields, body: data, boundary: boundary)
         }
@@ -308,7 +322,7 @@ actor Reader {
     func replaceChecked(_ bytes: Data, entry: PaperEntry, matching digest: String,
                         source: LinkedSource? = nil) async throws -> PaperEntry {
         try Wire.validatePDF(bytes)
-        if let source { _ = try await checkedRoot(source.link) }
+        if let source { _ = try await checkedRoot(source.link.destination) }
         let boundary = "PaperDesk-\(UUID().uuidString)"
         let body = Wire.multipart(filename: entry.name, pdf: bytes, boundary: boundary)
         guard try await Wire.digest(currentBytes(entry)) == digest else {

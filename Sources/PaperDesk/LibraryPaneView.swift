@@ -1,10 +1,13 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct LibraryPaneView: View {
     @EnvironmentObject private var desk: Desk
     @Binding var pane: LibraryPane
     var compact = false
-    @ViewState private var targeted = false
+    @ViewState private var hovered: String?
+    @ViewState private var rows = [String: CGRect]()
+    @ViewState private var listBounds = CGRect.zero
 
     private var remote: Bool { pane.shelf == .reader }
     private var available: Bool { remote ? desk.connected : desk.directory != nil }
@@ -25,16 +28,14 @@ struct LibraryPaneView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .controlBackgroundColor))
         .overlay {
-            if targeted {
+            if hovered == pane.folder && (!remote || desk.connected) && !desk.busy {
                 RoundedRectangle(cornerRadius: 12).stroke(.tint, lineWidth: 3).padding(4).allowsHitTesting(false)
             }
         }
-        .dropDestination(for: URL.self) { urls, _ in
-            guard !urls.isEmpty, !desk.busy, desk.sheet == nil, !remote || desk.connected else { return false }
-            if remote && urls.contains(where: \.hasDirectoryPath) { return false }
-            desk.accept(urls, send: remote)
-            return true
-        } isTargeted: { targeted = $0 }
+        .coordinateSpace(name: "library-drop")
+        .onPreferenceChange(FolderFrames.self) { rows = $0 }
+        .onDrop(of: [.fileURL], delegate: LibraryDrop(desk: desk, remote: remote,
+            rows: rows, listBounds: listBounds, hovered: $hovered))
     }
 
     private var header: some View {
@@ -60,8 +61,14 @@ struct LibraryPaneView: View {
             HStack(spacing: 10) {
                 Button { desk.goUp(pane.shelf) } label: { Image(systemName: "chevron.up") }
                     .disabled(!desk.canGoUp(pane.shelf)).help("上一级")
-                Text(title).lineLimit(1).truncationMode(.middle)
-                    .foregroundStyle(available ? .primary : .secondary).help(pane.folder)
+                if !remote, let folder = desk.directory {
+                    Label(title, systemImage: "folder").lineLimit(1).truncationMode(.middle)
+                        .contentShape(Rectangle()).draggable(folder)
+                        .help("\(folder.path)\n拖到右侧可发送整个文件夹")
+                } else {
+                    Text(title).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(available ? .primary : .secondary).help(pane.folder)
+                }
                 Spacer()
                 if available {
                     Text("\(pane.files.count) 项").monospacedDigit().foregroundStyle(.secondary)
@@ -99,14 +106,17 @@ struct LibraryPaneView: View {
                     Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
                         .font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize()
                 }
-            }.padding(.vertical, 6).contentShape(Rectangle()).tag(file.id).help(file.path)
+            }.padding(.vertical, 6).contentShape(Rectangle())
+                .modifier(LibraryDrag(file: file, remote: remote, hovering: hovered == file.path))
+                .tag(file.id).help(file.path)
         }
         .listStyle(.inset)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("library-drop")) } action: { listBounds = $0 }
         .contextMenu(forSelectionType: String.self) { ids in
             if let file = item(ids) {
                 Button(file.isFolder ? "打开文件夹" : "展开预览") { desk.open(file, on: pane.shelf) }
                     .disabled(!file.isFolder && !PreviewPolicy.allows(file.size))
-                if !file.isFolder { transfer(file) }
+                transfer(file)
             }
         } primaryAction: { ids in
             if let file = item(ids) { desk.open(file, on: pane.shelf) }
@@ -124,11 +134,11 @@ struct LibraryPaneView: View {
     }
 
     @ViewBuilder private func transfer(_ file: PaperEntry) -> some View {
-        if remote {
+        if remote && !file.isFolder {
             Button("保存副本…") { desk.save(file) }.disabled(desk.busy)
-        } else if desk.connected {
+        } else if !remote && desk.connected {
             Button("发送到电子纸…") {
-                desk.accept([URL(fileURLWithPath: file.path)], send: true)
+                desk.accept([URL(fileURLWithPath: file.path, isDirectory: file.isFolder)], send: true)
             }.disabled(desk.busy)
         }
     }
@@ -148,9 +158,10 @@ struct LibraryPaneView: View {
                     }.buttonStyle(.borderedProminent)
                 }
                 Spacer(minLength: 0)
-                if !file.isFolder { transfer(file) }
+                transfer(file)
             } else if available {
-                Text(compact ? "双击或回车打开" : "单击选择，双击或回车打开").font(.callout).foregroundStyle(.secondary)
+                Text(remote ? "可拖入 PDF 或文件夹" : (compact ? "双击或回车打开" : "单击选择，双击或回车打开"))
+                    .font(.callout).foregroundStyle(.secondary)
                 Spacer()
                 if !compact && !remote && desk.connected && pane.files.contains(where: { !$0.isFolder }) {
                     Button("发送列表…") {
@@ -182,9 +193,100 @@ struct LibraryPaneView: View {
                 }
             } else {
                 Text("此处没有 PDF").font(.headline)
-                if remote { Text("拖入 PDF 即可发送").foregroundStyle(.secondary) }
+                if remote { Text("从左侧或访达拖入 PDF 或文件夹").foregroundStyle(.secondary) }
             }
             Spacer()
         }.multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(18)
+    }
+}
+
+private struct FolderFrames: PreferenceKey {
+    static let defaultValue = [String: CGRect]()
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+private struct LibraryDrag: ViewModifier {
+    let file: PaperEntry
+    let remote: Bool
+    let hovering: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if !remote {
+            content.draggable(URL(fileURLWithPath: file.path, isDirectory: file.isFolder))
+        } else if file.isFolder {
+            content
+                .background(.tint.opacity(hovering ? 0.16 : 0), in: RoundedRectangle(cornerRadius: 6))
+                .overlay {
+                    if hovering {
+                        RoundedRectangle(cornerRadius: 6).stroke(.tint, lineWidth: 2).allowsHitTesting(false)
+                    }
+                }
+                .background(GeometryReader { proxy in
+                    Color.clear.preference(key: FolderFrames.self,
+                        value: [file.path: proxy.frame(in: .named("library-drop"))])
+                })
+        } else { content }
+    }
+}
+
+/// Only the pane owns a drop target. Registering individual List rows can
+/// prevent the remaining list background from accepting Finder drops.
+@MainActor struct LibraryDrop: DropDelegate {
+    let desk: Desk
+    let remote: Bool
+    let rows: [String: CGRect]
+    let listBounds: CGRect
+    @Binding var hovered: String?
+
+    private var available: Bool { !desk.busy && desk.sheet == nil && (!remote || desk.connected) }
+
+    func destination(at point: CGPoint) -> String {
+        guard remote else { return desk.local.folder }
+        guard listBounds.contains(point) else { return desk.remote }
+        return rows.first(where: { $0.value.insetBy(dx: -10, dy: -3).contains(point) })?.key ?? desk.remote
+    }
+
+    func validateDrop(info: DropInfo) -> Bool { available && info.hasItemsConforming(to: [.fileURL]) }
+    func dropEntered(info: DropInfo) { hovered = destination(at: info.location) }
+    func dropExited(info: DropInfo) { hovered = nil }
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        let path = destination(at: info.location)
+        if hovered != path { hovered = path }
+        return DropProposal(operation: available ? .copy : .forbidden)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        hovered = nil
+        return receive(info.itemProviders(for: [.fileURL]), at: info.location)
+    }
+
+    func receive(_ providers: [NSItemProvider], at point: CGPoint) -> Bool {
+        guard available, !providers.isEmpty else { return false }
+        let target = destination(at: point)
+        let reader = desk.reader
+        // Start every load before returning to AppKit. Finder may deliver the
+        // URLs in a different order, so retain the original selection order.
+        let count = providers.count
+        var urls = [URL?](repeating: nil, count: count)
+        var remaining = count
+        for (index, provider) in providers.enumerated() {
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+                let url = data.flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+                Task { @MainActor in
+                    if let url, url.isFileURL { urls[index] = url }
+                    remaining -= 1
+                    guard remaining == 0, available, !remote || desk.reader === reader else { return }
+                    let files = urls.compactMap { $0 }
+                    guard files.count == count else {
+                        desk.error = "未能读取全部拖入的文件，请在访达中确认后重试。"
+                        return
+                    }
+                    desk.accept(files, send: remote, to: remote ? target : nil)
+                }
+            }
+        }
+        return true
     }
 }

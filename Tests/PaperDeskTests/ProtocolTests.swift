@@ -109,6 +109,7 @@ func loopbackProtocol() async throws {
     #expect(updated.id == remote.id)
     #expect(try await reader.download(remote) == file)
     let annotated = try await verifyInkExport(reader, source: fresh)
+    try await verifyFolderDrop(reader, original: file, annotated: annotated)
     try await verifyReplacedRoot(reader, pdf: annotated)
     try await verifyReconnect(reader, original: file, edited: fresh, annotated: annotated)
     let huge = PaperEntry(id: "declared-large", path: "Document/a.pdf", isFolder: false)
@@ -119,6 +120,63 @@ func loopbackProtocol() async throws {
     #expect(reader.previews.byteCount == 0)
     try await verifyAutomaticConnection(reader, identity: identity, serial: serial,
                                         original: file, edited: fresh, annotated: annotated)
+}
+
+@MainActor private func verifyFolderDrop(_ reader: Reader, original: Data, annotated: Data) async throws {
+    let id = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: id))
+    defer { defaults.removePersistentDomain(forName: id) }
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(id, isDirectory: true)
+    let book = root.appendingPathComponent("资料 + 教材", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    for name in ["A", "B"] {
+        let folder = book.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try original.write(to: folder.appendingPathComponent("同名.PDF"))
+    }
+    let extra = root.appendingPathComponent("笔迹.pdf")
+    try annotated.write(to: extra)
+    let target = "Document/Drop-" + id
+    let prior = target + "/资料 + 教材/A/同名.PDF"
+    try await reader.uploadNew(annotated, to: prior)
+    let synced = root.appendingPathComponent("Linked", isDirectory: true)
+    try FileManager.default.createDirectory(at: synced, withIntermediateDirectories: false)
+    let linkedTarget = "Document/Synced-" + id
+    try await reader.ensureFolder(linkedTarget)
+    let desk = Desk(defaults: defaults)
+    desk.attach(reader, serial: "drop", entries: try await reader.entries())
+    try desk.configureLink(local: synced, remote: linkedTarget)
+    try await waitForSync(desk)
+    let originalLink = try #require(desk.link)
+    desk.device.move(to: "Document")
+    desk.showLocal(book)
+    await desk.listing?.value
+    #expect(desk.accept([book, extra], send: true, to: target))
+    let request = try #require(desk.pending)
+    let plan = SendPlan(request.urls, to: request.target, existing: desk.index)
+    #expect(plan.uploads.map(\.relativePath) == ["资料 + 教材/B/同名.PDF", "笔迹.pdf"])
+    #expect(plan.items.compactMap(\.skip) == ["设备已有"])
+    #expect(try await reader.entries().count == desk.index.count)
+    desk.transfer(plan)
+    try await waitForSync(desk)
+    #expect(desk.directory == book && desk.remote == "Document" && desk.link == originalLink)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: synced.path).isEmpty)
+    #expect(defaults.dictionary(forKey: desk.syncSettingsKey) == nil)
+    for (path, expected) in [(prior, annotated), (target + "/资料 + 教材/B/同名.PDF", original),
+                             (target + "/笔迹.pdf", annotated)] {
+        let file = try #require(desk.index.first(where: { $0.path == path }))
+        #expect(try await reader.currentBytes(file) == expected)
+    }
+    #expect(SendPlan(request.urls, to: target, existing: desk.index).uploads.isEmpty)
+    let stale = ReaderFolder(path: target, id: "previous-folder-id")
+    await #expect(throws: PaperError.self) {
+        try await reader.uploadNew(original, to: target + "/New/Unsafe.pdf", under: stale)
+    }
+    #expect(try await reader.entries().allSatisfy { !$0.path.hasPrefix(target + "/New") })
+    desk.disconnect()
+    desk.attach(reader, serial: "drop", entries: try await reader.entries())
+    try await waitForSync(desk)
+    #expect(desk.link == originalLink && desk.directory == synced && desk.remote == linkedTarget)
 }
 
 @MainActor

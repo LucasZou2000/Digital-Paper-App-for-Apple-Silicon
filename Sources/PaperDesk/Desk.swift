@@ -27,7 +27,7 @@ enum DeskSheet: String, Identifiable {
     @Published private(set) var backupFolder: URL?
     @Published private(set) var link: FolderLink?
     @Published private(set) var conflicts: [SyncConflict] = []
-    @Published var pending: [URL] = []
+    @Published var pending: SendRequest?
     @Published var sharing = false
 
     @Published private(set) var listing: Task<Void, Never>?
@@ -153,23 +153,30 @@ enum DeskSheet: String, Identifiable {
 
     func choosePDFs(send: Bool) {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.pdf]
+        panel.allowedContentTypes = send ? [.pdf, .folder] : [.pdf]
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = send
+        if send { panel.resolvesAliases = false }
         panel.allowsMultipleSelection = send
         panel.directoryURL = directory
         panel.prompt = send ? "查看发送清单" : "打开"
         if panel.runModal() == .OK { accept(panel.urls, send: send) }
     }
 
-    func accept(_ urls: [URL], send: Bool = false) {
-        guard !busy, sheet == nil, let first = urls.first, first.isFileURL else { return }
-        if first.hasDirectoryPath || (try? first.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+    @discardableResult
+    func accept(_ urls: [URL], send: Bool = false, to destination: String? = nil) -> Bool {
+        guard !busy, sheet == nil, let first = urls.first, urls.allSatisfy(\.isFileURL) else { return false }
+        if send {
+            let target = destination ?? remote
+            guard connected, folders.contains(target) else { return false }
+            pending = SendRequest(urls: urls, target: target)
+            sheet = .transfer
+        } else if first.hasDirectoryPath || (try? first.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
             showLocal(first)
-        } else if send {
-            pending = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "pdf" }
-            if !pending.isEmpty { sheet = .transfer }
         } else if first.pathExtension.lowercased() == "pdf" {
             showLocal(first.deletingLastPathComponent(), select: first.standardizedFileURL.path)
-        }
+        } else { return false }
+        return true
     }
 
     func goUp(_ shelf: Shelf) {
@@ -295,20 +302,28 @@ enum DeskSheet: String, Identifiable {
 
     func transfer(_ plan: SendPlan) {
         let files = plan.uploads
-        guard let reader, !busy, !files.isEmpty, folders.contains(plan.target) else { return }
+        guard let reader, !busy, !files.isEmpty else { return }
+        guard plan.target == "Document" || index.contains(where: {
+            $0.isFolder && $0.path == plan.target && $0.id == plan.folderID
+        }) else {
+            sheet = nil
+            error = "电子纸目录已变化，请刷新并重新选择目标。"
+            return
+        }
+        let destination = ReaderFolder(path: plan.target, id: plan.folderID)
         let skipped = plan.items.count - files.count
         sheet = nil
         run("发送 PDF") {
             for (n, file) in files.enumerated() {
                 try Task.checkCancellation()
-                let path = plan.target + "/" + file.url.lastPathComponent
-                self.taskLabel = "发送 \(n+1)/\(files.count) · \(file.url.lastPathComponent)"
+                let path = plan.target + "/" + file.relativePath
+                self.taskLabel = "发送 \(n+1)/\(files.count) · \(file.relativePath)"
                 self.progress = Double(n) / Double(files.count)
                 let bytes = try await file.reviewedBytes()
-                try await reader.uploadNew(bytes, to: path)
+                try await reader.uploadNew(bytes, to: path, under: destination)
             }
             self.progress = 1
-            self.notice = "已发送 \(files.count) 份，跳过 \(skipped) 份 · \(plan.target)"
+            self.notice = "已发送 \(files.count) 份，跳过 \(skipped) 项 · \(plan.target)"
             self.taskLabel = "刷新电子纸目录"
             try await self.reloadRemote(reader, reloadPreview: false)
         }
