@@ -1,5 +1,6 @@
 name: PaperDesk
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches: [main, Develop]
@@ -21,4 +22,31 @@ jobs:
           python-version: '3.12'
       - run: python3 -m pip install -r Integration/requirements.txt
       - run: Scripts/integration.sh
+      - run: Scripts/ios-test.sh
       - run: Scripts/build.sh
+      - name: Upload verified Apple silicon package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PaperDesk-Mac
+          path: |
+            dist/PaperDesk-arm64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: Scripts/build-ios.sh
+      - name: Upload unsigned iPhone and iPad package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PaperDesk-iOS
+          path: |
+            dist/PaperDesk-iOS-unsigned.ipa
+            dist/PaperDesk-iOS-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 7
