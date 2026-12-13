@@ -168,34 +168,3 @@ final class Channel: Sendable {
         return Reply(data: data, http: http)
     }
 }
-
-enum IdentityStore {
-    private static func query(_ serial: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "io.github.LucasZou2000.PaperDesk.device",
-         kSecAttrAccount as String: serial]
-    }
-
-    static func read(_ serial: String) throws -> PaperIdentity? {
-        var request = query(serial)
-        request[kSecReturnData as String] = true
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(request as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else {
-            throw PaperError("无法读取钥匙串（\(status)），请允许 PaperDesk 访问配对记录。")
-        }
-        return try JSONDecoder().decode(PaperIdentity.self, from: data)
-    }
-
-    static func save(_ identity: PaperIdentity, for serial: String) throws {
-        let match = query(serial)
-        let values: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(identity),
-                                      kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
-        var status = SecItemAdd(match.merging(values) { _, v in v } as CFDictionary, nil)
-        if status == errSecDuplicateItem {
-            status = SecItemUpdate(match as CFDictionary, values as CFDictionary)
-        }
-        guard status == errSecSuccess else { throw PaperError("设备已配对，但钥匙串保存失败（\(status)）。") }
-    }
-}

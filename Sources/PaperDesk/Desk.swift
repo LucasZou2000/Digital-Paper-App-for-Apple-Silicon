@@ -3,7 +3,7 @@ import CryptoKit
 import UniformTypeIdentifiers
 
 enum DeskSheet: String, Identifiable {
-    case connect, sync, newFolder, transfer
+    case connect, sync, newFolder, transfer, conflicts
     var id: Self { self }
 }
 
@@ -23,11 +23,18 @@ enum DeskSheet: String, Identifiable {
     @Published var progress: Double?
     @Published var notice = "" { didSet { backupFolder = nil } }
     @Published private(set) var backupFolder: URL?
+    @Published private(set) var link: FolderLink?
+    @Published private(set) var conflicts: [SyncConflict] = []
     @Published var pending: [URL] = []
     @Published var sharing = false
 
     @Published private(set) var listing: Task<Void, Never>?
     private var job: Task<Void, Never>?
+    private let defaults: UserDefaults
+    private var linkKey: String { "linked." + syncSettingsKey }
+
+    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+
     var busy: Bool { job != nil }
     var connected: Bool { reader != nil }
     var syncSettingsKey: String {
@@ -101,7 +108,7 @@ enum DeskSheet: String, Identifiable {
                 }
                 if root {
                     localRoot = folder
-                    UserDefaults.standard.set(folder.path, forKey: "library")
+                    defaults.set(folder.path, forKey: "library")
                 }
                 directory = folder
                 local.replace(entries, in: folder.path)
@@ -163,9 +170,22 @@ enum DeskSheet: String, Identifiable {
         device.replace(entries, in: "Document")
         notice = "已连接 · \(entries.filter { !$0.isFolder }.count) 份文档"
         sheet = nil
+        conflicts = []
+        link = nil
+        guard let data = defaults.data(forKey: linkKey) else { return }
+        do {
+            let saved = try JSONDecoder().decode(FolderLink.self, from: data)
+            link = saved
+            synchronizeLink(initial: entries)
+        } catch {
+            self.error = "无法读取自动同步设置。请在「同步文件夹」中重新选择目录。"
+        }
     }
 
     func disconnect() {
+        guard !busy else { return }
+        link = nil
+        conflicts = []
         sharing = false
         if preview?.shelf == .reader { closePreview() }
         reader?.previews.clear()
@@ -263,7 +283,7 @@ enum DeskSheet: String, Identifiable {
         panel.allowedContentTypes = [.pdf]
         panel.nameFieldStringValue = file.displayName + "（电子纸）.pdf"
         panel.directoryURL = directory
-        panel.message = "从电子纸重新读取已保存的最新版本。请选择新的文件名，原稿会保留。"
+        panel.message = "原样保存电子纸上的最新 PDF，保留已有的独立笔迹批注。请选择新的文件名。"
         panel.prompt = "保存副本"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         run("取回最新副本") {
@@ -294,6 +314,97 @@ enum DeskSheet: String, Identifiable {
                 let entries = try await PaperEntry.readDirectory(dir)
                 if self.directory == dir { self.local.replace(entries) }
             }
+        }
+    }
+
+    func configureLink(local: URL, remote: String) throws {
+        guard connected, !busy, !deviceID.isEmpty else { throw PaperError("请连接电子纸后再设置。") }
+        var chosen = try FolderLink(local: local, remote: remote, entries: index)
+        if let link, chosen.local == link.local, chosen.remote == link.remote,
+           chosen.localID == link.localID, chosen.folderID == link.folderID { chosen = link }
+        defaults.set(try JSONEncoder().encode(chosen), forKey: linkKey)
+        link = chosen
+        conflicts = []
+        synchronizeLink()
+    }
+
+    func unlinkFolder() {
+        guard !busy, connected else { return }
+        defaults.removeObject(forKey: linkKey)
+        link = nil
+        conflicts = []
+        notice = "已停止自动同步，两端文件及备份均保留"
+    }
+
+    // Select both versions for inspection. As with a normal click, never open a preview implicitly.
+    func locate(_ conflict: SyncConflict) {
+        guard !busy, let link, let entry = conflict.action.entry else { return }
+        sheet = nil
+        run("定位两个版本") {
+            try link.validate(self.index)
+            let file = try conflict.action.scope.child(conflict.id)
+            let folder = file.deletingLastPathComponent()
+            let files = try await PaperEntry.readDirectory(folder)
+            try Task.checkCancellation()
+            guard files.contains(where: { $0.path == file.path && !$0.isFolder }),
+                  self.index.contains(where: { $0.id == entry.id && $0.path == entry.path }) else {
+                throw PaperError("文档位置已改变，请重新同步。")
+            }
+            self.listing?.cancel()
+            self.listing = nil
+            self.closePreview()
+            self.localRoot = link.local
+            self.directory = folder
+            self.local.replace(files, in: folder.path)
+            self.local.selected = file.path
+            self.device.move(to: entry.parent)
+            self.device.selected = entry.id
+            self.notice = "已选中两个版本。双击可分别查看，检查后点「处理冲突」。"
+        }
+    }
+
+    func synchronizeLink(initial: [PaperEntry]? = nil,
+                         resolution: (SyncConflict, SyncConflict.Choice)? = nil) {
+        guard let reader, let link, !busy else { return }
+        let scope = FolderSync(local: link.local, remote: link.remote, deviceID: deviceID)
+        sheet = nil
+        run(resolution == nil ? "检查同步文件夹" : "重新核对冲突版本") {
+            let entries: [PaperEntry]
+            if let initial { entries = initial }
+            else { entries = try await reader.entries() }
+            try Task.checkCancellation()
+            try link.validate(entries)
+            if resolution == nil {
+                self.device.replace(entries, in: link.remote)
+                self.showLocal(link.local)
+                let openFolder = self.listing
+                await openFolder?.value
+                try Task.checkCancellation()
+                guard self.directory == link.local, openFolder?.isCancelled == false else {
+                    throw PaperError("未能打开同步文件夹，请检查本机路径及访问权限。")
+                }
+            }
+            let report = try await scope.reconcile(link: link, entries: entries, peer: .device(reader),
+                                                    resolution: resolution) { [weak self] n, total, path in
+                await self?.updateProgress(n, total, path)
+            }
+            if let (conflict, _) = resolution {
+                self.conflicts.removeAll { $0.id == conflict.id }
+            } else {
+                self.conflicts = report.conflicts
+            }
+            self.notice = report.changes.summary
+            self.backupFolder = report.changes.backupFolder
+            self.taskLabel = "刷新同步文件夹"
+            try await self.reloadRemote(reader)
+            if let directory = self.directory {
+                let files = try await PaperEntry.readDirectory(directory)
+                if self.directory == directory {
+                    self.local.replace(files)
+                    self.reconcilePreview(.local)
+                }
+            }
+            if !self.conflicts.isEmpty { self.sheet = .conflicts }
         }
     }
 

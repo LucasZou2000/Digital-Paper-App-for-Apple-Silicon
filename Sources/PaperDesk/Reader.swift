@@ -153,13 +153,20 @@ actor Reader {
         return data
     }
 
+    // Neither export nor sync may use the preview cache or re-render pages.
+    func currentBytes(_ file: PaperEntry) async throws -> Data {
+        let latest = try await lookup(file.path)
+        guard latest.id == file.id, !latest.isFolder else {
+            throw PaperError("电子纸上的文档已更换，请先刷新。")
+        }
+        return try await download(latest)
+    }
+
     func saveLatest(_ file: PaperEntry, to url: URL) async throws {
         guard url.isFileURL, !FileManager.default.fileExists(atPath: url.path) else {
             throw PaperError("为保留原稿，副本需要使用新的文件名。")
         }
-        let latest = try await lookup(file.path)
-        guard latest.id == file.id else { throw PaperError("电子纸上的文档已更换，请先刷新。") }
-        let bytes = try await download(latest)
+        let bytes = try await currentBytes(file)
         previews.invalidate(file.id)
         try Task.checkCancellation()
         try bytes.write(to: url, options: .withoutOverwriting)
@@ -200,7 +207,7 @@ actor Reader {
         }
     }
 
-    // Never PUT to an ID resolved from an existing path. The file may contain handwritten notes.
+    // Manual transfers and new files never overwrite a document.
     func uploadNew(_ pdf: Data, to path: String) async throws {
         guard PaperEntry.validPath(path), path.lowercased().hasSuffix(".pdf") else {
             throw PaperError("只能发送 PDF 文件。")
@@ -232,5 +239,29 @@ actor Reader {
         guard PaperEntry.validID(id) else { throw PaperError("设备未返回有效的新文件编号。") }
         try await send("PUT", "/documents/\(id)/file", body: body,
                        type: "multipart/form-data; boundary=\(boundary)", timeout: 90)
+    }
+
+    func verifyWrite(_ bytes: Data, path: String, expectedID: String? = nil) async throws -> PaperEntry {
+        let latest = try await lookup(path)
+        guard !latest.isFolder, expectedID == nil || expectedID == latest.id,
+              try await download(latest) == bytes else {
+            throw PaperError("电子纸返回的内容与发送版本不同，未确认同步。请检查「\(path)」及备份。")
+        }
+        return latest
+    }
+
+    // Only linked sync can update an existing ID, after backing up the observed version.
+    // The protocol has no atomic conditional write. Never retry the PUT or delete to recreate.
+    func replaceChecked(_ bytes: Data, entry: PaperEntry, matching digest: String) async throws -> PaperEntry {
+        try Wire.validatePDF(bytes)
+        let boundary = "PaperDesk-\(UUID().uuidString)"
+        let body = Wire.multipart(filename: entry.name, pdf: bytes, boundary: boundary)
+        guard try await Wire.digest(currentBytes(entry)) == digest else {
+            throw PaperError("电子纸上的「\(entry.name)」又有改动，未覆盖。请重新同步。")
+        }
+        previews.invalidate(entry.id)
+        try await send("PUT", "/documents/\(entry.id)/file", body: body,
+                       type: "multipart/form-data; boundary=\(boundary)", timeout: 90)
+        return try await verifyWrite(bytes, path: entry.path, expectedID: entry.id)
     }
 }

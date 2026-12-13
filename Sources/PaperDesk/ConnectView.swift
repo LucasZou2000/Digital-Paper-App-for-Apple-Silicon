@@ -68,8 +68,10 @@ struct ConnectView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 SecureField("电子纸显示的配对码", text: $pin).focused($pinFocused)
                     .textFieldStyle(.roundedBorder).controlSize(.large).disabled(working)
-                Toggle("将配对密钥存入本机钥匙串，下次直接连接", isOn: $remember)
+                Toggle("在本机加密保存配对记录，下次直接连接", isOn: $remember)
                     .disabled(working)
+                Text("密钥与记录分开保存在当前用户目录，不读取钥匙串。同一账户下能读取两者的程序仍可解密。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("解锁电子纸，接入同一 Wi-Fi 或使用可传数据的 USB 线。可选择发现的设备，或输入电子纸的 IP 地址。")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -86,7 +88,7 @@ struct ConnectView: View {
                 }
                 TextField("IP 地址或 .local 主机名", text: $host)
                     .textFieldStyle(.roundedBorder).controlSize(.large).disabled(working)
-                Text("首次连接会在设备上请求配对码。USB 连接需设备提供可用的网络接口。")
+                Text("首次使用本地加密存储需在电子纸上重新配对一次。不会读取旧钥匙串。")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if let message {
@@ -122,18 +124,18 @@ struct ConnectView: View {
             do {
                 let address = try ReaderAddress(host)
                 let identity: PaperIdentity
+                let isNew = pairing != nil
                 if let registration = pairing {
                     let code = pin.trimmingCharacters(in: .whitespacesAndNewlines)
                     pin = ""
                     pairing = nil
                     identity = try await registration.complete(pin: code)
                     try Task.checkCancellation()
-                    if remember { try IdentityStore.save(identity, for: serial) }
                 } else {
                     let registration = Registration(address)
                     serial = try await registration.serialNumber()
                     try Task.checkCancellation()
-                    if !force, let stored = try IdentityStore.read(serial) {
+                    if !force, let stored = try IdentityStore.live.read(serial) {
                         identity = stored
                     } else {
                         try await registration.begin()
@@ -148,7 +150,10 @@ struct ConnectView: View {
                 try Task.checkCancellation()
                 let items = try await reader.entries()
                 try Task.checkCancellation()
-                if remember { lastHost = host }
+                if remember {
+                    if isNew { try IdentityStore.live.save(identity, for: serial) }
+                    lastHost = host
+                }
                 desk.attach(reader, serial: serial, entries: items)
             } catch {
                 if !Task.isCancelled { message = error.localizedDescription }

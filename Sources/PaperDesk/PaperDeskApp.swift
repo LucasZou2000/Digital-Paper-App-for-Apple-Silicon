@@ -112,6 +112,7 @@ struct LibraryView: View {
             switch sheet {
             case .connect: ConnectView()
             case .sync: SyncView()
+            case .conflicts: ConflictView()
             case .newFolder: NewFolderView()
             case .transfer: TransferView()
             }
@@ -122,7 +123,7 @@ struct LibraryView: View {
     }
 
     @ViewBuilder private var status: some View {
-        if desk.busy || !desk.notice.isEmpty {
+        if desk.busy || !desk.notice.isEmpty || !desk.conflicts.isEmpty {
             Divider()
             HStack(spacing: 10) {
                 if desk.busy {
@@ -136,13 +137,19 @@ struct LibraryView: View {
                 } else {
                     Text(desk.notice).lineLimit(1).truncationMode(.middle)
                     Spacer()
+                    if !desk.conflicts.isEmpty {
+                        Button("处理冲突（\(desk.conflicts.count)）") { desk.sheet = .conflicts }
+                            .buttonStyle(.borderedProminent)
+                    }
                     if let folder = desk.backupFolder {
                         Button("查看新备份") {
                             NSWorkspace.shared.activateFileViewerSelecting([folder])
                         }.help(folder.path)
                     }
-                    Button { desk.notice = "" } label: { Image(systemName: "xmark") }
-                        .buttonStyle(.plain).help("关闭提示")
+                    if !desk.notice.isEmpty {
+                        Button { desk.notice = "" } label: { Image(systemName: "xmark") }
+                            .buttonStyle(.plain).help("关闭提示")
+                    }
                 }
             }.foregroundStyle(.secondary).padding(.horizontal, 18).frame(height: 40)
         }
@@ -159,7 +166,7 @@ struct LibraryView: View {
             Button { desk.choosePDFs(send: true) } label: { Label("发送", systemImage: "arrow.up.doc") }
                 .help("发送一份或多份 PDF").disabled(!desk.connected || desk.busy)
             Button { desk.sheet = .sync } label: { Label("同步", systemImage: "arrow.triangle.2.circlepath") }
-                .help("预览文件夹同步和批注备份").disabled(!desk.connected || desk.busy)
+                .help("设置自动同步文件夹或手动传输 PDF").disabled(!desk.connected || desk.busy)
             Button {
                 desk.sharing = true
                 openWindow(id: "presentation")

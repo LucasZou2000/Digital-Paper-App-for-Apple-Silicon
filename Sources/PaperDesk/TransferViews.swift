@@ -6,6 +6,7 @@ struct FolderPicker: View {
 
     var body: some View {
         Picker("电子纸", selection: $target) {
+            if target.isEmpty { Text("选择电子纸目录…").tag("").disabled(true) }
             ForEach(desk.folders, id: \.self) { path in
                 Text(path).tag(path)
             }

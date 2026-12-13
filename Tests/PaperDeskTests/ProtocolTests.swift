@@ -101,8 +101,134 @@ func loopbackProtocol() async throws {
     let remote = try await reader.lookup(path)
     #expect(try await reader.download(remote) == fresh)
     await #expect(throws: PaperError.self) { try await reader.uploadNew(fresh, to: path) }
+    await #expect(throws: PaperError.self) {
+        try await reader.replaceChecked(file, entry: remote, matching: Wire.digest(file))
+    }
+    #expect(try await reader.download(remote) == fresh)
+    let updated = try await reader.replaceChecked(file, entry: remote, matching: Wire.digest(fresh))
+    #expect(updated.id == remote.id)
+    #expect(try await reader.download(remote) == file)
+    let annotated = try await verifyInkExport(reader, source: fresh)
+    try await verifyReconnect(reader, original: file, edited: fresh, annotated: annotated)
     let huge = PaperEntry(id: "declared-large", path: "Document/a.pdf", isFolder: false)
     await #expect(throws: PaperError.self) { try await reader.preview(huge) }
     let partial = PaperEntry(id: "partial", path: "Document/b.pdf", isFolder: false)
     await #expect(throws: HTTPFailure.self) { try await reader.preview(partial) }
+}
+
+@MainActor
+private func verifyInkExport(_ reader: Reader, source: Data) async throws -> Data {
+    let doc = try #require(PDFDocument(data: source))
+    let page = try #require(doc.page(at: 0))
+    let body = try #require(page.string)
+    #expect(body.contains("PaperDesk loopback document"))
+    for offset in [0, 80] {
+        let stroke = PDFAnnotation(bounds: CGRect(x: 40, y: 250 + offset, width: 120, height: 48),
+                                   forType: .ink, withProperties: nil)
+        let path = NSBezierPath()
+        path.move(to: NSPoint(x: 4, y: 4))
+        path.line(to: NSPoint(x: 76, y: 42))
+        stroke.add(path)
+        page.addAnnotation(stroke)
+    }
+    let bytes = try #require(doc.dataRepresentation())
+    let name = "Document/Ink/\(UUID().uuidString).pdf"
+    try await reader.uploadNew(bytes, to: name)
+    let item = try await reader.lookup(name)
+    let output = FileManager.default.temporaryDirectory.appendingPathComponent(item.name)
+    defer { try? FileManager.default.removeItem(at: output) }
+    try await reader.saveLatest(item, to: output)
+    let exported = try Data(contentsOf: output)
+    #expect(exported == bytes)
+    let copy = try #require(PDFDocument(data: exported))
+    let copyPage = try #require(copy.page(at: 0))
+    let strokes = copyPage.annotations.filter { $0.type == "Ink" }
+    try #require(strokes.count == 2)
+    #expect(try await MarkedPage.collect(copy).first?.inkCount == 2)
+    #expect(strokes.allSatisfy { $0.paths?.count == 1 })
+    // Edit an in-memory copy only. PaperDesk's transfer path never removes annotations.
+    copyPage.removeAnnotation(strokes[0])
+    let revised = try #require(copy.dataRepresentation())
+    let reopened = try #require(PDFDocument(data: revised))
+    let edited = try #require(reopened.page(at: 0))
+    #expect(edited.string == body)
+    #expect(edited.annotations.filter { $0.type == "Ink" }.count == 1)
+    #expect(try await MarkedPage.collect(reopened).first?.inkCount == 1)
+    #expect(edited.annotations.contains { $0.contents == "Fresh ink test note" })
+    #expect(try Data(contentsOf: output) == bytes)
+    #expect(try await reader.currentBytes(item) == bytes)
+    return bytes
+}
+
+@MainActor
+private func verifyReconnect(_ reader: Reader, original: Data, edited: Data, annotated: Data) async throws {
+    let id = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: id))
+    defer { defaults.removePersistentDomain(forName: id) }
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(id, isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let local = folder.appendingPathComponent("Test.pdf")
+    try original.write(to: local)
+    let remote = "Document/Test-\(id)"
+    try await reader.ensureFolder(remote)
+    let first = Desk(defaults: defaults)
+    let entries = try await reader.entries()
+    first.attach(reader, serial: "reader-A", entries: entries)
+    defaults.set(["local": folder.path, "remote": remote], forKey: first.syncSettingsKey)
+    first.disconnect()
+    first.attach(reader, serial: "reader-A", entries: entries)
+    #expect(first.link == nil && !first.busy)
+    try first.configureLink(local: folder, remote: remote)
+    try await waitForSync(first)
+    let doc = try await reader.lookup(remote + "/Test.pdf")
+    #expect(try await reader.download(doc) == original)
+    first.disconnect()
+
+    let desk = Desk(defaults: defaults)
+    desk.attach(reader, serial: "reader-B", entries: entries)
+    #expect(desk.link == nil && !desk.busy)
+    desk.disconnect()
+    try await reader.uploadNew(annotated, to: remote + "/Class/Ink.pdf")
+    try edited.write(to: local)
+    desk.attach(reader, serial: "reader-A", entries: try await reader.entries())
+    try await waitForSync(desk)
+    #expect(desk.directory?.path == folder.path)
+    #expect(desk.remote == remote)
+    #expect(try Data(contentsOf: folder.appendingPathComponent("Class/Ink.pdf")) == annotated)
+    #expect(try await reader.download(doc) == edited)
+    desk.disconnect()
+
+    try original.write(to: local)
+    _ = try await reader.replaceChecked(annotated, entry: doc, matching: Wire.digest(edited))
+    desk.attach(reader, serial: "reader-A", entries: try await reader.entries())
+    try await waitForSync(desk)
+    #expect(desk.sheet == .conflicts)
+    let pending = try #require(desk.conflicts.first)
+    #expect(pending.reason == .both)
+    #expect(try Data(contentsOf: local) == original)
+    #expect(try await reader.download(doc) == annotated)
+    desk.locate(pending)
+    try await waitForSync(desk)
+    #expect(desk.local.current?.path == local.path)
+    #expect(desk.device.current?.id == doc.id)
+    #expect(desk.preview == nil && desk.conflicts.count == 1)
+    desk.synchronizeLink(resolution: (pending, .reader))
+    try await waitForSync(desk)
+    #expect(desk.conflicts.isEmpty && desk.sheet == nil)
+    #expect(try Data(contentsOf: local) == annotated)
+    let saved = try #require(desk.backupFolder)
+    #expect(try Data(contentsOf: saved.appendingPathComponent("Test.pdf")) == original)
+    desk.unlinkFolder()
+    desk.disconnect()
+    desk.attach(reader, serial: "reader-A", entries: try await reader.entries())
+    #expect(desk.link == nil && !desk.busy)
+    #expect(try Data(contentsOf: local) == annotated)
+}
+
+@MainActor
+private func waitForSync(_ desk: Desk) async throws {
+    for _ in 0..<500 where desk.busy { try await Task.sleep(for: .milliseconds(20)) }
+    try #require(!desk.busy)
+    try #require(desk.error == nil)
 }

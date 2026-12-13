@@ -8,9 +8,9 @@ struct SyncAction: Identifiable, Sendable {
     var localPath: String? { localHash == nil ? nil : relativePath }
     var readerPath: String? { entry.map { String($0.path.dropFirst(scope.remote.count + 1)) } }
 
-    fileprivate let entry: PaperEntry?
-    fileprivate let localHash: String?
-    fileprivate let scope: FolderSync
+    let entry: PaperEntry?
+    let localHash: String?
+    let scope: FolderSync
 }
 
 struct SyncReport: Sendable {
@@ -21,11 +21,11 @@ struct SyncReport: Sendable {
     var backupFolder: URL?
 
     var summary: String {
-        "已发送 \(uploaded) · 取回 \(downloaded) · 新备份 \(saved) · 已有相同内容 \(unchanged)"
+        "已发送 \(uploaded) · 取回 \(downloaded) · 新备份 \(saved) · 保持原样 \(unchanged)"
     }
 }
 
-/// Additive sync. An existing document is never a write target, on either side.
+/// Manual preview and transfer stay additive. Linked folders use a separate baseline.
 struct FolderSync: Sendable, Equatable {
     let local: URL
     let remote: String
@@ -59,8 +59,8 @@ struct FolderSync: Sendable, Equatable {
         return ".paperdesk-\(key).json"
     }
 
-    func plan(entries: [PaperEntry]) throws -> [SyncAction] {
-        let previous = try loadManifest()
+    func plan(entries: [PaperEntry], verifyAll: Bool = false) throws -> [SyncAction] {
+        let previous = try loadManifest(ignorePrevious: verifyAll)
         var files: [String: String] = [:]
         var documents: [String: PaperEntry] = [:]
         let prefix = remote + "/"
@@ -216,12 +216,13 @@ struct FolderSync: Sendable, Equatable {
         return try fileHash(url) == stamp.remoteHash
     }
 
-    private func loadManifest() throws -> [String: Stamp] {
+    private func loadManifest(ignorePrevious: Bool = false) throws -> [String: Stamp] {
         try validate(remote)
         guard remote.components(separatedBy: "/").first == "Document", !deviceID.isEmpty,
               local.isFileURL, try itemType(local) == .typeDirectory else {
             throw SyncError("请选择有效的本地文件夹和设备目录。")
         }
+        if ignorePrevious { return [:] }
         let file = try child(manifest)
         guard try itemType(file) != nil else { return [:] }
         return try JSONDecoder().decode([String: Stamp].self, from: Data(contentsOf: file))
@@ -243,7 +244,7 @@ struct FolderSync: Sendable, Equatable {
     }
 
     /// Recheck each path component after network waits, including backup and manifest paths.
-    private func child(_ path: String, createParents: Bool = false) throws -> URL {
+    func child(_ path: String, createParents: Bool = false) throws -> URL {
         try validate(path)
         var url = local
         guard try itemType(url) == .typeDirectory else { throw SyncError("本地目录已变化，请重新选择。") }

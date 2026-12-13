@@ -78,7 +78,7 @@ struct Preview: View {
                     } label: { Label("在电子纸打开", systemImage: "ipad") }.disabled(!ready || desk.busy)
                     Button { desk.save(entry) } label: {
                         Label("保存副本", systemImage: "square.and.arrow.down")
-                    }.disabled(desk.busy || loading).help("从电子纸取回最新保存的 PDF，保留笔迹")
+                    }.disabled(desk.busy || loading).help("原样取回最新 PDF，保留文件中已有的独立笔迹批注")
                 } else {
                     Button {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)])

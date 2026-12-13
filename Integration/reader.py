@@ -411,7 +411,8 @@ class Fixture(BaseHTTPRequestHandler):
                 check(key in files, 404)
                 return self.reply(files[key], fmt="application/pdf")
             if cmd == "PUT":
-                check(key not in files, 409)
+                # Only documents created by the test client support in-place updates.
+                check(key != "pdf", 409)
                 msg = BytesParser(policy=default).parsebytes(
                     b"Content-Type: " + self.headers["Content-Type"].encode() + b"\r\n\r\n" + raw
                 )
